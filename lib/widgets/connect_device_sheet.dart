@@ -1,15 +1,17 @@
 // File: lib/widgets/connect_device_sheet.dart
 
-import 'dart:async';
+import 'package:firebase_database/firebase_database.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/device_data.dart';
+import '../services/access_approval_service.dart';
+import '../services/auth_service.dart';
 import '../services/device_service.dart';
-import '../services/security_service.dart';
-import '../services/sensor_stream_service.dart';
 
-/// Modal Bottom Sheet untuk menghubungkan/pairing aplikasi SIMETRI ke perangkat ESP32
-/// melalui Kode Perangkat / Device ID unik tanpa memerlukan akun login.
+/// Modal Bottom Sheet untuk menghubungkan aplikasi SIMETRI ke perangkat ESP32
+/// melalui alur Persetujuan Akses Admin Lokal (Firebase Spark Friendly).
+/// Tidak memerlukan login/registrasi pengguna dan tidak memerlukan Cloud Functions berbayar.
 class ConnectDeviceSheet extends StatefulWidget {
   final Function(DeviceData connectedDevice) onConnected;
 
@@ -22,14 +24,16 @@ class ConnectDeviceSheet extends StatefulWidget {
 class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
     with SingleTickerProviderStateMixin {
   late AnimationController _pulseController;
-  final TextEditingController _deviceCodeController = TextEditingController();
+  final TextEditingController _deviceIdController = TextEditingController();
 
-  // Step state: 0 = input pairing code, 1 = connecting, 2 = success
+  // State: 0 = input & verifikasi, 1 = memeriksa izin ke database, 2 = sukses
   int _state = 0;
-  String _statusMessage = 'Menghubungkan ke ESP32...';
+  String _statusMessage = 'Memeriksa status izin akses...';
+  String? _errorMessage;
   DeviceData? _connectedDeviceData;
-
-  Timer? _connectTimer;
+  String _targetDeviceId = '';
+  String _userAnonymousUid = 'Memuat UID...';
+  bool _isEspOnline = false;
 
   @override
   void initState() {
@@ -39,14 +43,36 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
       duration: const Duration(milliseconds: 1500),
     )..repeat(reverse: true);
 
-    _deviceCodeController.text = DeviceService.deviceIdNotifier.value;
+    _initAnonymousSessionAndDefaultDevice();
+  }
+
+  Future<void> _initAnonymousSessionAndDefaultDevice({bool forceRefresh = false}) async {
+    final currentDevId = await DeviceService.getPairedDeviceId();
+    if (mounted) {
+      _deviceIdController.text = currentDevId.isNotEmpty ? currentDevId : 'SIMETRI_ESP32_001';
+    }
+
+    try {
+      final user = await AuthService.instance.ensureAnonymousSession(forceRefresh: forceRefresh);
+      if (mounted && user != null && user.uid.isNotEmpty) {
+        setState(() {
+          _userAnonymousUid = user.uid;
+        });
+      }
+    } catch (_) {
+      final persistentUid = await AuthService.instance.getPersistentUid();
+      if (mounted) {
+        setState(() {
+          _userAnonymousUid = persistentUid ?? 'Sesi Belum Siap (Periksa Internet)';
+        });
+      }
+    }
   }
 
   @override
   void dispose() {
     _pulseController.dispose();
-    _deviceCodeController.dispose();
-    _connectTimer?.cancel();
+    _deviceIdController.dispose();
     super.dispose();
   }
 
@@ -57,60 +83,102 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
     Navigator.pop(context);
   }
 
-  Future<void> _startConnection() async {
-    final code = _deviceCodeController.text.trim();
-    if (code.isEmpty) {
+  void _copyUidToClipboard() {
+    if (_userAnonymousUid.isNotEmpty && !_userAnonymousUid.startsWith('Memuat')) {
+      Clipboard.setData(ClipboardData(text: _userAnonymousUid));
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          backgroundColor: Color(0xff1A1423),
-          content: Text('Kode perangkat tidak boleh kosong!'),
+          content: Text('UID anonim berhasil disalin ke clipboard.'),
+          duration: Duration(seconds: 2),
+          backgroundColor: Color(0xff00D9A6),
         ),
       );
+    }
+  }
+
+  Future<void> _verifyAccess() async {
+    final targetId = _deviceIdController.text.trim();
+    if (targetId.isEmpty) {
+      setState(() {
+        _errorMessage = 'Device ID wajib diisi.';
+      });
       return;
     }
 
-    // Simpan Device ID aktif & set target di stream service
-    await DeviceService.savePairedDeviceId(code);
-    SensorStreamService.instance.setActiveDeviceId(code);
-
     setState(() {
       _state = 1;
-      _statusMessage = 'Menghubungkan ke perangkat ($code)...';
+      _errorMessage = null;
+      _statusMessage = 'Memeriksa izin akses perangkat ($targetId)...';
+      _targetDeviceId = targetId;
     });
 
-    _connectTimer = Timer(const Duration(milliseconds: 800), () {
-      if (!mounted) return;
-      setState(() {
-        _statusMessage = 'Membaca telemetri sensor PZEM-004T di node devices/$code...';
-      });
+    try {
+      // 1. Verifikasi izin aktif pada node permissions/$uid/$deviceId
+      final result = await AccessApprovalService.instance.verifyDeviceAccess(targetId);
 
-      _connectTimer = Timer(const Duration(milliseconds: 900), () async {
-        if (!mounted) return;
-
-        // Ambil data live dari service dan generate hardware security token
-        final secureToken = await SecurityService.getOrGenerateDeviceToken();
-        await SecurityService.logSecurityEvent(
-          'Pairing IoT',
-          'Smart Meter ESP32 ($code) terhubung (Hardware Token: $secureToken)',
-        );
-        final deviceData = await DeviceService().connectDevice();
-        _connectedDeviceData = deviceData;
-
-        // Kirim callback status terhubung
-        widget.onConnected(deviceData);
-
+      if (!result.isGranted) {
         if (!mounted) return;
         setState(() {
-          _statusMessage = 'Sinkronisasi data energi ESP32 berhasil!';
-          _state = 2;
+          _state = 0;
+          _errorMessage = result.message;
         });
+        return;
+      }
 
-        _connectTimer = Timer(const Duration(milliseconds: 900), () {
-          if (!mounted) return;
-          Navigator.pop(context);
-        });
+      // 2. Izin aktif dikonfirmasi -> Periksa telemetri nyata ESP32
+      if (!mounted) return;
+      setState(() {
+        _statusMessage = 'Izin aktif terverifikasi! Memeriksa telemetri ESP32...';
       });
-    });
+
+      bool espOnline = false;
+      try {
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        const maxStaleMs = 30000;
+
+        final liveSnapshot = await FirebaseDatabase.instance
+            .ref('devices/$targetId/live')
+            .get()
+            .timeout(const Duration(seconds: 3));
+
+        if (liveSnapshot.exists && liveSnapshot.value is Map) {
+          final liveMap = liveSnapshot.value as Map;
+          final dynamic rawTs = liveMap['server_timestamp'] ?? liveMap['timestamp'];
+          int? lastTs;
+          if (rawTs is int) {
+            lastTs = rawTs;
+          } else if (rawTs is num) {
+            lastTs = rawTs.toInt();
+          }
+
+          if (lastTs != null && (nowMs - lastTs).abs() < maxStaleMs) {
+            espOnline = true;
+          }
+        }
+      } catch (dbErr) {
+        debugPrint('ConnectDeviceSheet check status warning: $dbErr');
+      }
+
+      _isEspOnline = espOnline;
+
+      // 3. Konfigurasi state perangkat
+      final deviceData = await DeviceService().connectDevice();
+      _connectedDeviceData = deviceData;
+
+      if (!mounted) return;
+      setState(() {
+        _state = 2;
+        _statusMessage = result.message;
+      });
+
+      widget.onConnected(deviceData);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _state = 0;
+        _errorMessage = 'Terjadi kesalahan sistem: $e';
+      });
+    }
   }
 
   @override
@@ -155,7 +223,7 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
                             borderRadius: BorderRadius.circular(10),
                           ),
                           child: const Icon(
-                            Icons.sensors_rounded,
+                            Icons.verified_user_rounded,
                             color: Color(0xff00D9A6),
                             size: 20,
                           ),
@@ -166,7 +234,7 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Pairing Smart Meter ESP32',
+                                'Persetujuan Akses Perangkat SIMETRI',
                                 style: TextStyle(
                                   color: Colors.white,
                                   fontSize: 16,
@@ -175,7 +243,7 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
                               ),
                               SizedBox(height: 2),
                               Text(
-                                'Hubungkan ponsel & perangkat via Firebase',
+                                'Persetujuan izin admin lokal tanpa login',
                                 style: TextStyle(color: Colors.white54, fontSize: 11),
                                 overflow: TextOverflow.ellipsis,
                               ),
@@ -195,8 +263,8 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
               const SizedBox(height: 20),
 
               // Dynamic content based on _state
-              if (_state == 0) _buildPairingInputView(),
-              if (_state == 1) _buildConnectingView(),
+              if (_state == 0) _buildApprovalInputView(),
+              if (_state == 1) _buildVerifyingView(),
               if (_state == 2) _buildSuccessView(),
             ],
           ),
@@ -206,13 +274,13 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
   }
 
   // ----------------------------------------------------
-  // VIEW: Input Kode Pairing Perangkat ESP32
+  // VIEW: Tampilan UID & Input Device ID
   // ----------------------------------------------------
-  Widget _buildPairingInputView() {
+  Widget _buildApprovalInputView() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // Edukasi lintas internet
+        // Kartu Edukasi Alur Persetujuan Admin
         Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
@@ -223,11 +291,12 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
           child: const Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(Icons.wifi_tethering_rounded, color: Color(0xff00D9A6), size: 18),
+              Icon(Icons.admin_panel_settings_rounded, color: Color(0xff00D9A6), size: 18),
               SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  'ESP32 dan ponsel Anda dapat menggunakan jaringan internet berbeda. Cukup masukkan ID/Kode perangkat yang ingin dipantau.',
+                  'Tunjukkan UID anonim ini kepada administrator lokal untuk disetujui pada perangkat Anda. '
+                  'Aplikasi hanya menyatakan terhubung setelah izin aktif terverifikasi.',
                   style: TextStyle(color: Color(0xffB8C2D1), fontSize: 11, height: 1.4),
                 ),
               ),
@@ -236,9 +305,78 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
         ),
         const SizedBox(height: 16),
 
-        // Input Kode Perangkat
+        // Tampilan UID Anonim
         const Text(
-          'Kode / ID Perangkat ESP32:',
+          'UID Anonim Anda (Berikan ke Admin):',
+          style: TextStyle(
+            color: Colors.white70,
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        const SizedBox(height: 8),
+
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xff10233F),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: Colors.white12),
+          ),
+          child: Row(
+            children: [
+              const Icon(Icons.fingerprint_rounded, color: Color(0xff00D9A6), size: 20),
+              const SizedBox(width: 10),
+              Expanded(
+                child: SelectableText(
+                  _userAnonymousUid,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 13,
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.copy_rounded, color: Color(0xff00D9A6), size: 18),
+                tooltip: 'Salin UID',
+                onPressed: _copyUidToClipboard,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // Pesan Error jika ada
+        if (_errorMessage != null) ...[
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.redAccent.withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Colors.redAccent.withValues(alpha: 0.4)),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.error_outline_rounded, color: Colors.redAccent, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _errorMessage!,
+                    style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+        ],
+
+        // Input Device ID
+        const Text(
+          'Target Device ID:',
           style: TextStyle(
             color: Colors.white70,
             fontSize: 12,
@@ -251,79 +389,55 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
           decoration: BoxDecoration(
             color: const Color(0xff10233F),
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Colors.white12),
+            border: Border.all(
+              color: _errorMessage != null ? Colors.redAccent.withValues(alpha: 0.5) : Colors.white12,
+            ),
           ),
           child: Row(
             children: [
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 14),
-                child: Icon(Icons.tag_rounded, color: Color(0xff00D9A6), size: 20),
+                child: Icon(Icons.memory_rounded, color: Color(0xff00D9A6), size: 20),
               ),
               Expanded(
                 child: TextField(
-                  controller: _deviceCodeController,
+                  controller: _deviceIdController,
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 15,
                     fontWeight: FontWeight.bold,
-                    letterSpacing: 0.5,
                   ),
                   decoration: const InputDecoration(
                     border: InputBorder.none,
-                    hintText: 'Misal: simetri_01',
+                    hintText: 'Misal: SIMETRI_ESP32_001',
                     hintStyle: TextStyle(color: Colors.white30, fontSize: 13),
                   ),
                 ),
               ),
-              if (_deviceCodeController.text.isNotEmpty)
+              if (_deviceIdController.text.isNotEmpty)
                 IconButton(
                   icon: const Icon(Icons.clear_rounded, color: Colors.white38, size: 18),
                   onPressed: () {
-                    setState(() => _deviceCodeController.clear());
+                    setState(() {
+                      _deviceIdController.clear();
+                      _errorMessage = null;
+                    });
                   },
                 ),
             ],
           ),
         ),
-        const SizedBox(height: 8),
-
-        // Hint pilihan cepat
-        Row(
-          children: [
-            const Text(
-              'Rekomendasi ID: ',
-              style: TextStyle(color: Colors.white38, fontSize: 11),
-            ),
-            GestureDetector(
-              onTap: () {
-                setState(() => _deviceCodeController.text = 'simetri_01');
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: const Color(0xff00D9A6).withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: const Text(
-                  'simetri_01',
-                  style: TextStyle(color: Color(0xff00D9A6), fontSize: 11, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ),
-          ],
-        ),
-
         const SizedBox(height: 20),
 
-        // Tombol Pairing / Hubungkan
+        // Tombol Periksa Izin Akses
         SizedBox(
           width: double.infinity,
           height: 48,
           child: ElevatedButton.icon(
-            onPressed: _startConnection,
-            icon: const Icon(Icons.link_rounded, size: 20),
+            onPressed: _verifyAccess,
+            icon: const Icon(Icons.verified_user_rounded, size: 20),
             label: const Text(
-              'Hubungkan Perangkat Ini',
+              'Periksa & Verifikasi Izin',
               style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
             ),
             style: ElevatedButton.styleFrom(
@@ -339,9 +453,9 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
   }
 
   // ----------------------------------------------------
-  // VIEW: Proses Sinkronisasi / Connecting
+  // VIEW: Memverifikasi Status Izin
   // ----------------------------------------------------
-  Widget _buildConnectingView() {
+  Widget _buildVerifyingView() {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
@@ -361,7 +475,7 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
           ),
           const SizedBox(height: 18),
           const Text(
-            'Menghubungkan ke ESP32...',
+            'Memverifikasi Izin Akses...',
             style: TextStyle(
               color: Colors.white,
               fontSize: 15,
@@ -380,12 +494,12 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
   }
 
   // ----------------------------------------------------
-  // VIEW: Sukses Terhubung
+  // VIEW: Sukses Verifikasi Izin Akses
   // ----------------------------------------------------
   Widget _buildSuccessView() {
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+      padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 16),
       decoration: BoxDecoration(
         color: const Color(0xff10233F),
         borderRadius: BorderRadius.circular(16),
@@ -394,8 +508,8 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
       child: Column(
         children: [
           Container(
-            width: 48,
-            height: 48,
+            width: 44,
+            height: 44,
             decoration: const BoxDecoration(
               color: Color(0xff00D9A6),
               shape: BoxShape.circle,
@@ -403,23 +517,81 @@ class _ConnectDeviceSheetState extends State<ConnectDeviceSheet>
             child: const Icon(
               Icons.check_rounded,
               color: Color(0xff071426),
-              size: 30,
+              size: 28,
             ),
           ),
-          const SizedBox(height: 16),
-          Text(
-            'Perangkat ${_deviceCodeController.text} Terhubung!',
-            style: const TextStyle(
+          const SizedBox(height: 14),
+          const Text(
+            'Izin Akses Terverifikasi!',
+            style: TextStyle(
               color: Colors.white,
               fontSize: 16,
               fontWeight: FontWeight.bold,
             ),
           ),
-          const SizedBox(height: 6),
-          const Text(
-            'Aliran data sensor PZEM-004T telah aktif dari Firebase.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white70, fontSize: 12),
+          const SizedBox(height: 4),
+          Text(
+            'Device ID: $_targetDeviceId',
+            style: const TextStyle(
+              color: Color(0xff00D9A6),
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 12),
+
+          // Pembeda status: Izin aktif vs Status Telemetri ESP32
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: _isEspOnline
+                  ? const Color(0xff00D9A6).withValues(alpha: 0.15)
+                  : Colors.amber.withValues(alpha: 0.15),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: _isEspOnline
+                    ? const Color(0xff00D9A6).withValues(alpha: 0.4)
+                    : Colors.amber.withValues(alpha: 0.4),
+              ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  _isEspOnline ? Icons.wifi_rounded : Icons.wifi_off_rounded,
+                  color: _isEspOnline ? const Color(0xff00D9A6) : Colors.amber,
+                  size: 18,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _isEspOnline
+                        ? 'ESP32 Online & telemetri terbaca secara sah.'
+                        : 'ESP32 belum aktif/offline. Menunggu pengiriman data pertama dari perangkat.',
+                    style: TextStyle(
+                      color: _isEspOnline ? const Color(0xff00D9A6) : Colors.amber,
+                      fontSize: 11,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
+
+          // Tombol Selesai
+          SizedBox(
+            width: double.infinity,
+            height: 40,
+            child: ElevatedButton(
+              onPressed: _handleClose,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xff00D9A6),
+                foregroundColor: const Color(0xff071426),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+              child: const Text('Buka Dasbor', style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
           ),
         ],
       ),

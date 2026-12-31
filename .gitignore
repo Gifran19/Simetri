@@ -62,8 +62,11 @@ ios/Runner/GoogleService-Info.plist
 !.env.example
 
 # Node.js (firebase-admin backend / tools)
-node_modules/
+**/node_modules/
 package-lock.json
+**/package-lock.json
+backend/functions/lib/
+serviceAccountKey*.json
 
 # Simetri_Review – folder review lokal, bukan bagian source code
 Simetri_Review/
@@ -72,3 +75,10 @@ Simetri_Review/
 # BACKUP FIRMWARE – tidak di-track di repo utama
 # ============================================================
 firmware_iot/*_backup/
+
+# ============================================================
+# FIRMWARE ESP32 – file secrets lokal (berisi kredensial nyata)
+# ============================================================
+firmware_iot/**/secrets.h
+firmware_iot/*.zip
+

@@ -3,8 +3,13 @@ import 'package:fl_chart/fl_chart.dart';
 
 class MonthlyEnergyChart extends StatelessWidget {
   final List<double> data;
+  final bool isConnected;
 
-  const MonthlyEnergyChart({super.key, required this.data});
+  const MonthlyEnergyChart({
+    super.key,
+    required this.data,
+    this.isConnected = true,
+  });
 
   static const List<String> _months = [
     'Jan',
@@ -23,10 +28,27 @@ class MonthlyEnergyChart extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bool isEmpty = data.isEmpty || data.every((e) => e == 0);
+    // Nilai valid jika ada minimal satu bulan > 0.00001 (tidak menganggap 0.002 sebagai kosong)
+    final bool isEmpty = data.isEmpty || data.every((e) => e <= 0.00001);
     final displayData = isEmpty ? List<double>.filled(12, 0.0) : data;
-    final maxVal = isEmpty ? 100.0 : displayData.reduce((a, b) => a > b ? a : b);
-    final double maxY = maxVal > 150 ? ((maxVal / 20).ceil() * 20 + 20).toDouble() : 180.0;
+    final maxVal = isEmpty ? 0.0 : displayData.reduce((a, b) => a > b ? a : b);
+
+    // Hitung maxY dan interval dinamis dengan rentang standar rumah tangga normal (0 - 100 kWh)
+    final double maxY;
+    final double interval;
+    if (isEmpty || maxVal <= 100.0) {
+      maxY = 100.0;
+      interval = 20.0;
+    } else if (maxVal <= 200.0) {
+      maxY = 200.0;
+      interval = 50.0;
+    } else if (maxVal <= 500.0) {
+      maxY = 500.0;
+      interval = 100.0;
+    } else {
+      maxY = ((maxVal * 1.25 / 50).ceil() * 50).toDouble();
+      interval = (maxY / 5).ceilToDouble();
+    }
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -74,12 +96,13 @@ class MonthlyEnergyChart extends StatelessWidget {
           const Text('kWh', style: TextStyle(color: Colors.white70, fontSize: 11)),
           const SizedBox(height: 12),
 
-          // Chart with ClipRect
+          // Chart with Top Padding to prevent label clipping
           SizedBox(
             height: 240,
             child: Stack(
               children: [
-                ClipRect(
+                Padding(
+                  padding: const EdgeInsets.only(top: 10, right: 8),
                   child: BarChart(
                     BarChartData(
                       maxY: maxY,
@@ -89,7 +112,7 @@ class MonthlyEnergyChart extends StatelessWidget {
                       gridData: FlGridData(
                         show: true,
                         drawVerticalLine: false,
-                        horizontalInterval: 20,
+                        horizontalInterval: interval,
                         getDrawingHorizontalLine: (value) =>
                             FlLine(color: const Color(0xff2A4365), strokeWidth: 1.0),
                       ),
@@ -101,7 +124,7 @@ class MonthlyEnergyChart extends StatelessWidget {
                                 ? _months[group.x]
                                 : '';
                             return BarTooltipItem(
-                              '$monthName\n${rod.toY.toStringAsFixed(1)} kWh',
+                              '$monthName\n${rod.toY.toStringAsFixed(3)} kWh',
                               const TextStyle(
                                 color: Colors.white,
                                 fontWeight: FontWeight.bold,
@@ -117,9 +140,12 @@ class MonthlyEnergyChart extends StatelessWidget {
                         leftTitles: AxisTitles(
                           sideTitles: SideTitles(
                             showTitles: true,
-                            interval: 20,
+                            interval: interval,
                             reservedSize: 32,
                             getTitlesWidget: (value, meta) {
+                              if (value < 0 || value > maxY + (interval * 0.05)) {
+                                return const SizedBox();
+                              }
                               return Text(
                                 value.toInt().toString(),
                                 textAlign: TextAlign.right,
@@ -178,19 +204,21 @@ class MonthlyEnergyChart extends StatelessWidget {
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(color: Colors.white10),
                       ),
-                      child: const Column(
+                      child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.bar_chart_rounded, color: Colors.white38, size: 28),
-                          SizedBox(height: 6),
+                          const Icon(Icons.bar_chart_rounded, color: Colors.white38, size: 28),
+                          const SizedBox(height: 6),
                           Text(
-                            'Grafik bulanan belum tersedia',
-                            style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold),
+                            isConnected ? 'Belum ada rekaman histori' : 'Grafik bulanan belum tersedia',
+                            style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold),
                           ),
-                          SizedBox(height: 2),
+                          const SizedBox(height: 2),
                           Text(
-                            'Hubungkan perangkat IoT untuk mulai menyinkronkan data.',
-                            style: TextStyle(color: Colors.white38, fontSize: 10),
+                            isConnected
+                                ? 'Data akumulasi bulanan akan tercatat otomatis saat tersimpan di database.'
+                                : 'Hubungkan perangkat IoT untuk mulai menyinkronkan data.',
+                            style: const TextStyle(color: Colors.white38, fontSize: 10),
                             textAlign: TextAlign.center,
                           ),
                         ],

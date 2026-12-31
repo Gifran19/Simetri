@@ -2,14 +2,18 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
-import 'energy_screen.dart';
 import '../firebase_options.dart';
 import '../models/device_data.dart';
+import '../models/scheduled_tariff.dart';
 import '../models/sensor_reading.dart';
+import '../models/yearly_energy_data.dart';
+import '../services/access_approval_service.dart';
+import '../services/auth_service.dart';
 import '../services/device_service.dart';
+import '../services/energy_database_service.dart';
+import '../services/live_status.dart';
 import '../services/sensor_stream_service.dart';
 import '../services/security_service.dart';
-import '../utils/responsive.dart';
 import '../widgets/home_header.dart';
 import '../widgets/device_status_card.dart';
 import '../widgets/tariff_card.dart';
@@ -35,38 +39,125 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   bool _isConnected = false;
-  bool _devicePower = false;
+  bool _isOwner = false;
   DeviceData _device = DeviceData.disconnected();
 
+  // Status kontrol relay & konfirmasi telemetri
+  bool _relayPending = false;
+  bool _desiredRelay = false;
+  DateTime? _baselineTimestamp;
+  Timer? _pendingTimer;
+
   StreamSubscription<SensorReading>? _sensorSubscription;
+  StreamSubscription<List<double>>? _weeklySubscription;
+  StreamSubscription<YearlyEnergyData>? _yearlySubscription;
+  StreamSubscription<AccessApprovalResult>? _accessSubscription;
   final NumberFormat _currencyFormatter = NumberFormat.currency(
     locale: 'id_ID',
     symbol: 'Rp ',
     decimalDigits: 0,
   );
 
+  LiveStatus get _status => SensorStreamService.instance.status;
+  SensorReading? get _latestReading => SensorStreamService.instance.latestReading;
+
   @override
   void initState() {
     super.initState();
-    _initSensorStream();
-    _loadSavedConnectionState();
+    SensorStreamService.instance.statusNotifier.addListener(_onStatusChanged);
     DeviceService.connectionNotifier.addListener(_onConnectionNotifierChanged);
     DeviceService.deviceIdNotifier.addListener(_onDeviceIdChanged);
+    DeviceService.initTariff();
+    _initSensorStream();
+    _initHistoryStreams();
+    _loadSavedConnectionState();
   }
 
   @override
   void dispose() {
+    _pendingTimer?.cancel();
+    SensorStreamService.instance.statusNotifier.removeListener(_onStatusChanged);
     DeviceService.connectionNotifier.removeListener(_onConnectionNotifierChanged);
     DeviceService.deviceIdNotifier.removeListener(_onDeviceIdChanged);
     _sensorSubscription?.cancel();
+    _weeklySubscription?.cancel();
+    _yearlySubscription?.cancel();
+    _accessSubscription?.cancel();
     SensorStreamService.instance.stopStreaming();
     super.dispose();
   }
 
-  void _onDeviceIdChanged() {
+  void _onStatusChanged() {
     if (mounted) {
       setState(() {});
     }
+  }
+
+  void _onDeviceIdChanged() {
+    _initHistoryStreams();
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  /// Langganan stream histori mingguan dan tahunan dari Firebase RTDB
+  void _initHistoryStreams() {
+    _weeklySubscription?.cancel();
+    _yearlySubscription?.cancel();
+
+    final dbService = EnergyDatabaseService();
+    final now = DateTime.now();
+
+    // Ambil segera snapshot data awal agar tidak menunggu lama
+    dbService.fetchWeeklyEnergy().then((weekly) {
+      if (mounted && weekly.any((v) => v > 0)) {
+        setState(() {
+          _device = _device.copyWith(dailyHistory: weekly);
+        });
+      }
+    });
+
+    dbService.fetchYearlyData(now.year).then((yearly) {
+      if (mounted && (yearly.monthlyEnergy.any((v) => v > 0) || yearly.totalEnergy > 0)) {
+        final curMonthIdx = now.month - 1;
+        final curMonthEnergy = yearly.monthlyEnergy.length > curMonthIdx ? yearly.monthlyEnergy[curMonthIdx] : 0.0;
+        final curMonthCost = yearly.monthlyCost.length > curMonthIdx ? yearly.monthlyCost[curMonthIdx] : null;
+
+        setState(() {
+          _device = _device.copyWith(
+            monthlyEnergyHistory: yearly.monthlyEnergy,
+            monthlyCostHistory: yearly.monthlyCost,
+            monthlyEnergy: curMonthEnergy > _device.monthlyEnergy ? curMonthEnergy : _device.monthlyEnergy,
+            monthlyCost: (curMonthCost != null && curMonthCost > (_device.monthlyCost ?? 0)) ? curMonthCost : _device.monthlyCost,
+          );
+        });
+      }
+    });
+
+    _weeklySubscription = dbService.streamWeeklyEnergy().listen((weekly) {
+      if (mounted) {
+        setState(() {
+          _device = _device.copyWith(dailyHistory: weekly);
+        });
+      }
+    });
+
+    _yearlySubscription = dbService.streamYearlyData(now.year).listen((yearly) {
+      if (mounted) {
+        final curMonthIdx = now.month - 1;
+        final curMonthEnergy = yearly.monthlyEnergy.length > curMonthIdx ? yearly.monthlyEnergy[curMonthIdx] : 0.0;
+        final curMonthCost = yearly.monthlyCost.length > curMonthIdx ? yearly.monthlyCost[curMonthIdx] : null;
+
+        setState(() {
+          _device = _device.copyWith(
+            monthlyEnergyHistory: yearly.monthlyEnergy,
+            monthlyCostHistory: yearly.monthlyCost,
+            monthlyEnergy: curMonthEnergy > _device.monthlyEnergy ? curMonthEnergy : _device.monthlyEnergy,
+            monthlyCost: (curMonthCost != null && curMonthCost > (_device.monthlyCost ?? 0)) ? curMonthCost : _device.monthlyCost,
+          );
+        });
+      }
+    });
   }
 
   void _onConnectionNotifierChanged() {
@@ -76,24 +167,114 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  /// Langganan stream data sensor real-time (Firebase RTDB / Intelligent Simulator)
+  void _clearRelayPending() {
+    _pendingTimer?.cancel();
+    _pendingTimer = null;
+    if (mounted) {
+      setState(() {
+        _relayPending = false;
+      });
+    }
+  }
+
+  void _showNotification(String message, {bool isWarning = false}) {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        backgroundColor: const Color(0xff0D1F3C),
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(
+            color: isWarning ? Colors.amber : const Color(0xff00D9A6),
+            width: 1,
+          ),
+        ),
+        content: Row(
+          children: [
+            Icon(
+              isWarning ? Icons.warning_amber_rounded : Icons.info_outline_rounded,
+              color: isWarning ? Colors.amber : const Color(0xff00D9A6),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: const TextStyle(color: Colors.white, fontSize: 13),
+              ),
+            ),
+          ],
+        ),
+        duration: const Duration(seconds: 4),
+      ),
+    );
+  }
+
+  /// Langganan stream data sensor real-time dari Firebase RTDB
   void _initSensorStream() {
     _sensorSubscription = SensorStreamService.instance.readingStream.listen((reading) {
       if (!mounted) return;
-      if (_isConnected && _devicePower) {
-        final currentTariff = DeviceService.currentTariff;
-        final double dailyCost = reading.dailyEnergyKwh * currentTariff;
-        final double monthlyCost = reading.monthlyEnergyKwh * currentTariff;
 
-        // Perbarui data grafik harian (hari ini dinamis mengikuti akumulasi sensor)
-        final currentHistory = List<double>.from(
-          _device.dailyHistory.isEmpty
-              ? [2.1, 3.5, 1.8, 4.2, 3.1, 5.0, 4.5]
-              : _device.dailyHistory,
+      // Konfirmasi perintah relay dari telemetri baru
+      if (_relayPending) {
+        final confirmState = evaluateRelayConfirmation(
+          desired: _desiredRelay,
+          baselineTimestamp: _baselineTimestamp,
+          latest: reading,
         );
-        if (currentHistory.isNotEmpty) {
-          currentHistory[currentHistory.length - 1] = reading.dailyEnergyKwh;
+
+        if (confirmState == RelayCommandState.receivedControlDisabled) {
+          _clearRelayPending();
+          _showNotification(
+            'Perangkat menerima perintah, tetapi kontrol relay dinonaktifkan di firmware (ENABLE_RELAY_CONTROL=false).',
+            isWarning: true,
+          );
+        } else if (confirmState == RelayCommandState.outputReported) {
+          _clearRelayPending();
+          _showNotification(
+            'Perangkat mengonfirmasi status output relay: ${_desiredRelay ? 'ON' : 'OFF'} (sinyal GPIO terkonfirmasi).',
+          );
         }
+      }
+
+      if (_isConnected) {
+        // Biaya: Prioritaskan hasil perhitungan langsung dari ESP32 (reading.dailyCost / monthlyCost).
+        // Jika firmware belum menyertakan daily_cost tetapi appliedTariffPerKwh ada, kalikan energi dengan tarif terkonfirmasi.
+        // Jika tarif yang diterapkan perangkat belum diketahui, JANGAN gunakan tarif lokal sebagai pengganti diam-diam.
+        final double? dailyCost;
+        final double? monthlyCost;
+
+        if (reading.dailyCost != null) {
+          dailyCost = reading.dailyCost;
+          monthlyCost = reading.monthlyCost;
+        } else if (reading.appliedTariffPerKwh != null) {
+          dailyCost = (reading.dailyEnergyKwh * reading.appliedTariffPerKwh!).roundToDouble();
+          monthlyCost = (reading.monthlyEnergyKwh * reading.appliedTariffPerKwh!).roundToDouble();
+        } else {
+          dailyCost = null;
+          monthlyCost = null;
+        }
+
+        // Rekonsiliasi pemakaian bulanan:
+        // Gunakan akumulasi historis kalender bulanan jika lebih lengkap daripada pembacaan RAM sementara ESP32
+        final curMonthIdx = DateTime.now().month - 1;
+        final historyMonthlyEnergy = _device.monthlyEnergyHistory.length > curMonthIdx
+            ? _device.monthlyEnergyHistory[curMonthIdx]
+            : 0.0;
+        final historyMonthlyCost = _device.monthlyCostHistory.length > curMonthIdx
+            ? _device.monthlyCostHistory[curMonthIdx]
+            : null;
+
+        final effectiveMonthlyEnergy = historyMonthlyEnergy > reading.monthlyEnergyKwh
+            ? historyMonthlyEnergy
+            : reading.monthlyEnergyKwh;
+        // Prioritaskan historyMonthlyCost karena diagregasikan dari biaya riil harian (daily_history)
+        // yang memperhitungkan tarif berbeda per hari secara akurat, menghindari penggelembungan biaya akibat rumus flat ESP32.
+        final effectiveMonthlyCost = (historyMonthlyCost != null && historyMonthlyCost > 0.0)
+            ? historyMonthlyCost
+            : monthlyCost;
 
         setState(() {
           _device = _device.copyWith(
@@ -104,38 +285,121 @@ class _HomeScreenState extends State<HomeScreen> {
             powerFactor: reading.powerFactor,
             dailyEnergy: reading.dailyEnergyKwh,
             dailyCost: dailyCost,
-            monthlyEnergy: reading.monthlyEnergyKwh,
-            monthlyCost: monthlyCost,
-            isLiveStream: true,
-            streamSource: SensorStreamService.instance.streamSourceLabel,
-            dailyHistory: currentHistory,
+            resetDailyCost: dailyCost == null,
+            monthlyEnergy: effectiveMonthlyEnergy,
+            monthlyCost: effectiveMonthlyCost,
+            resetMonthlyCost: effectiveMonthlyCost == null,
+            isLiveStream: reading.isFromFirebase,
+            streamSource: SensorStreamService.instance.sourceLabel,
+            isSensorValid: reading.isValid,
+            isSensorStale: reading.isStale,
+            sensorStatusMessage: reading.sensorError,
           );
         });
       }
     });
   }
 
-  /// Memuat status koneksi dan power yang tersimpan sebelumnya
+  /// Memuat status koneksi yang tersimpan sebelumnya
   Future<void> _loadSavedConnectionState() async {
     final savedConnected = await DeviceService.isDeviceConnected();
-    final savedPower = await DeviceService.getDevicePower();
+    final explicitlyDisconnected = await DeviceService.isExplicitlyDisconnected();
+    final savedRole = await DeviceService.getUserRole();
     final powerLimit = await DeviceService.getPowerLimit();
     final budget = await DeviceService.getMonthlyBudget();
 
     if (!mounted) return;
+    final prevDaily = _device.dailyHistory;
+    final prevMonthlyEnergy = _device.monthlyEnergyHistory;
+    final prevMonthlyCost = _device.monthlyCostHistory;
+
+    final latest = SensorStreamService.instance.latestReading;
+    final defaultDev = DeviceService.getDeviceData(
+      isConnected: savedConnected,
+      powerLimitVa: powerLimit,
+      monthlyBudgetRp: budget,
+    );
+
     setState(() {
       _isConnected = savedConnected;
-      _devicePower = savedPower;
-      _device = DeviceService.getDeviceData(
-        isConnected: savedConnected,
-        isPowerOn: savedPower,
-        powerLimitVa: powerLimit,
-        monthlyBudgetRp: budget,
-      );
+      _isOwner = savedRole.toLowerCase() == 'owner';
+      _device = (latest != null && savedConnected)
+          ? defaultDev.copyWith(
+              voltage: latest.voltage,
+              current: latest.current,
+              power: latest.power,
+              frequency: latest.frequency,
+              powerFactor: latest.powerFactor,
+              dailyEnergy: latest.dailyEnergyKwh,
+              dailyCost: latest.dailyCost,
+              monthlyEnergy: latest.monthlyEnergyKwh,
+              monthlyCost: latest.monthlyCost,
+              dailyHistory: prevDaily,
+              monthlyEnergyHistory: prevMonthlyEnergy,
+              monthlyCostHistory: prevMonthlyCost,
+            )
+          : defaultDev.copyWith(
+              dailyHistory: prevDaily,
+              monthlyEnergyHistory: prevMonthlyEnergy,
+              monthlyCostHistory: prevMonthlyCost,
+            );
     });
 
-    if (savedConnected && savedPower) {
+    if (savedConnected) {
       SensorStreamService.instance.startStreaming();
+      // Verifikasi ulang izin dan role di latar belakang agar selalu sinkron
+      final pairedId = await DeviceService.getPairedDeviceId();
+      AccessApprovalService.instance.verifyDeviceAccess(pairedId).then((approval) {
+        if (approval.isGranted && mounted) {
+          final isOwner = approval.isOwner;
+          DeviceService.saveUserRole(approval.role);
+          if (_isOwner != isOwner) {
+            setState(() {
+              _isOwner = isOwner;
+            });
+          }
+        } else if (!approval.isGranted && mounted) {
+          // Jika izin belum diberikan atau telah dicabut, batalkan status terhubung
+          SensorStreamService.instance.stopStreaming();
+          DeviceService.saveConnectionState(false);
+          setState(() {
+            _isConnected = false;
+          });
+        }
+      }).catchError((_) {});
+    } else if (!explicitlyDisconnected) {
+      // Auto-reconnect HANYA jika pengguna BELUM secara sengaja menekan 'Putuskan'
+      final pairedId = await DeviceService.getPairedDeviceId();
+      // 1. Coba verifikasi cepat
+      try {
+        final approval = await AccessApprovalService.instance.verifyDeviceAccess(pairedId);
+        if (approval.isGranted && mounted) {
+          await DeviceService.saveConnectionState(true);
+          await DeviceService.saveUserRole(approval.role);
+          SensorStreamService.instance.startStreaming();
+          setState(() {
+            _isConnected = true;
+            _isOwner = approval.isOwner;
+          });
+          return;
+        }
+      } catch (_) {}
+
+      // 2. Jika verifikasi cepat tertunda oleh koneksi awal Firebase, dengarkan perubahan izin secara real-time
+      _accessSubscription?.cancel();
+      _accessSubscription = AccessApprovalService.instance.streamDeviceAccess(pairedId).listen((approval) async {
+        if (approval.isGranted && mounted) {
+          _accessSubscription?.cancel();
+          _accessSubscription = null;
+          await DeviceService.saveConnectionState(true);
+          await DeviceService.saveUserRole(approval.role);
+          SensorStreamService.instance.startStreaming();
+          setState(() {
+            _isConnected = true;
+            _isOwner = approval.isOwner;
+          });
+        }
+      });
     }
   }
 
@@ -149,25 +413,44 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (context) {
         return ConnectDeviceSheet(
           onConnected: (connectedData) async {
+            await DeviceService.setExplicitlyDisconnected(false);
             await DeviceService.saveConnectionState(true);
-            await DeviceService.saveDevicePower(true);
+            final pairedId = await DeviceService.getPairedDeviceId();
+            try {
+              final approval = await AccessApprovalService.instance.verifyDeviceAccess(pairedId);
+              if (approval.isGranted) {
+                await DeviceService.saveUserRole(approval.role);
+                if (mounted) {
+                  setState(() {
+                    _isOwner = approval.isOwner;
+                  });
+                }
+              }
+            } catch (_) {}
             final powerLimit = await DeviceService.getPowerLimit();
             final budget = await DeviceService.getMonthlyBudget();
 
             if (!mounted) return;
+            final prevDaily = _device.dailyHistory;
+            final prevMonthlyEnergy = _device.monthlyEnergyHistory;
+            final prevMonthlyCost = _device.monthlyCostHistory;
+
             setState(() {
               _isConnected = true;
-              _devicePower = true;
               _device = DeviceService.getDeviceData(
                 isConnected: true,
-                isPowerOn: true,
                 powerLimitVa: powerLimit,
                 monthlyBudgetRp: budget,
+              ).copyWith(
+                dailyHistory: prevDaily,
+                monthlyEnergyHistory: prevMonthlyEnergy,
+                monthlyCostHistory: prevMonthlyCost,
               );
             });
 
             // Mulai streaming sensor begitu terhubung
             SensorStreamService.instance.startStreaming();
+            _initHistoryStreams();
 
             messenger.showSnackBar(
               SnackBar(
@@ -183,7 +466,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'Smart Meter ESP32 terhubung! Data sensor PZEM-004T tersalurkan.',
+                        'Smart Meter ESP32 terhubung! Memantau telemetri telemetri nyata.',
                         style: TextStyle(color: Colors.white, fontSize: 13),
                       ),
                     ),
@@ -218,7 +501,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
           content: const Text(
-            'Perangkat saat ini aktif mengirim data sensor tegangan, arus, dan daya.\n\nApakah Anda ingin memutuskan koneksi?',
+            'Apakah Anda ingin memutuskan koneksi perangkat Smart Meter ini dari dashboard?',
             style: TextStyle(color: Colors.white70, fontSize: 13, height: 1.4),
           ),
           actions: [
@@ -245,16 +528,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   return;
                 }
 
-                await DeviceService.saveConnectionState(false);
-                await DeviceService.saveDevicePower(false);
-
-                // Hentikan stream sensor
+                _clearRelayPending();
+                await DeviceService.clearPairedDevice();
+                _weeklySubscription?.cancel();
+                _yearlySubscription?.cancel();
+                _accessSubscription?.cancel();
+                _accessSubscription = null;
                 SensorStreamService.instance.stopStreaming();
 
                 if (!mounted) return;
                 setState(() {
                   _isConnected = false;
-                  _devicePower = false;
+                  _isOwner = false;
                   _device = DeviceData.disconnected();
                 });
 
@@ -277,13 +562,11 @@ class _HomeScreenState extends State<HomeScreen> {
   void togglePower(bool value) async {
     if (!_isConnected) return;
 
-    final messenger = ScaffoldMessenger.of(context);
-
     // Keamanan: Minta otorisasi pengguna (Biometrik / PIN)
-    final actionTitle = value ? 'Nyalakan Smart Meter' : 'Matikan Smart Meter';
+    final actionTitle = value ? 'Nyalakan Saklar Relay' : 'Matikan Saklar Relay';
     final actionDesc = value
-        ? 'Verifikasi identitas untuk mengaktifkan kembali pemantauan sensor.'
-        : 'Verifikasi identitas untuk menonaktifkan pemantauan Smart Meter.';
+        ? 'Verifikasi identitas untuk mengirim perintah menyalakan saklar relay.'
+        : 'Verifikasi identitas untuk mengirim perintah mematikan saklar relay.';
 
     final authorized = await SecurityService.requestAuthorization(
       context: context,
@@ -292,74 +575,137 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     if (!authorized) {
-      messenger.showSnackBar(
-        const SnackBar(
-          content: Text('Otorisasi dibatalkan. Status Smart Meter tidak berubah.'),
-          duration: Duration(seconds: 2),
-        ),
-      );
+      _showNotification('Otorisasi dibatalkan. Status saklar tidak berubah.', isWarning: true);
       return;
     }
 
-    await DeviceService.saveDevicePower(value);
-    final powerLimit = await DeviceService.getPowerLimit();
-    final budget = await DeviceService.getMonthlyBudget();
-
-    // Kirim sinyal kontrol relay fisik ke ESP32 & sesuaikan streaming
-    if (value) {
-      SensorStreamService.instance.setRelayPower(true);
-      SensorStreamService.instance.startStreaming();
-    } else {
-      SensorStreamService.instance.setRelayPower(false);
-      SensorStreamService.instance.pauseStreamingToZero();
+    if (!_status.deviceReachable) {
+      _showNotification('Perangkat sedang offline. Perintah saklar tidak dapat dikirim.', isWarning: true);
+      return;
     }
 
-    if (!mounted) return;
-    setState(() {
-      _devicePower = value;
-      _device = DeviceService.getDeviceData(
-        isConnected: true,
-        isPowerOn: value,
-        powerLimitVa: powerLimit,
-        monthlyBudgetRp: budget,
-      );
-    });
+    _desiredRelay = value;
+    _baselineTimestamp = _latestReading?.timestamp;
 
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        backgroundColor: const Color(0xff0D1F3C),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(
-            color: value ? const Color(0xff00D9A6) : Colors.orangeAccent,
-            width: 1,
-          ),
-        ),
-        content: Row(
-          children: [
-            Icon(
-              value ? Icons.power_rounded : Icons.power_off_rounded,
-              color: value ? const Color(0xff00D9A6) : Colors.orangeAccent,
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                value
-                    ? 'Perangkat IoT dinyalakan (ON). Aliran data sensor aktif kembali.'
-                    : 'Perangkat IoT dimatikan (OFF). Aliran data sensor dinonaktifkan.',
-                style: const TextStyle(color: Colors.white, fontSize: 13),
-              ),
-            ),
-          ],
-        ),
-        duration: const Duration(seconds: 2),
-      ),
+    // Tulis perintah ke Firebase RTDB
+    final result = await SensorStreamService.instance.writeRelayCommand(value);
+
+    switch (result) {
+      case RelayWriteResult.deviceNotReachable:
+        _showNotification('Perangkat tidak terjangkau. Perintah dibatalkan.', isWarning: true);
+        return;
+      case RelayWriteResult.demoNotSent:
+        _showNotification('Mode DEMO: perintah tidak dikirim ke perangkat nyata.', isWarning: true);
+        return;
+      case RelayWriteResult.firebaseUnavailable:
+        _showNotification('Firebase belum siap. Periksa koneksi internet.', isWarning: true);
+        return;
+      case RelayWriteResult.permissionDenied:
+        _showNotification('Izin ditolak oleh server Firebase.', isWarning: true);
+        return;
+      case RelayWriteResult.timedOut:
+        _showNotification('Gagal mengirim perintah: waktu habis.', isWarning: true);
+        return;
+      case RelayWriteResult.failed:
+        _showNotification('Gagal mengirim perintah ke server.', isWarning: true);
+        return;
+      case RelayWriteResult.written:
+        setState(() {
+          _relayPending = true;
+        });
+
+        // Pasang timeout 20 detik untuk konfirmasi telemetri
+        _pendingTimer?.cancel();
+        _pendingTimer = Timer(kRelayConfirmTimeout, () {
+          if (_relayPending && mounted) {
+            _clearRelayPending();
+            _showNotification(
+              'Batas waktu konfirmasi habis (20 detik). Perangkat belum melaporkan perubahan status relay.',
+              isWarning: true,
+            );
+          }
+        });
+
+        _showNotification('Perintah terkirim ke server. Menunggu konfirmasi telemetri perangkat...');
+        break;
+    }
+  }
+
+  Future<void> _handleTariffChanged(
+    double value,
+    DateTime effectiveDate,
+    String date,
+    String note,
+  ) async {
+    if (!_isOwner) {
+      _showNotification('Hanya Owner perangkat yang berhak mengubah tarif listrik.', isWarning: true);
+      return;
+    }
+    final result = await DeviceService.updateTariffAsync(
+      value,
+      date,
+      note,
+      effectiveDate: effectiveDate,
     );
+    if (!mounted) return;
+    setState(() {});
+
+    final now = DateTime.now();
+    final todayStart = DateTime(now.year, now.month, now.day);
+    final effectiveStart = DateTime(effectiveDate.year, effectiveDate.month, effectiveDate.day);
+    final isScheduled = effectiveStart.isAfter(todayStart);
+
+    switch (result) {
+      case TariffWriteResult.written:
+        if (isScheduled) {
+          _showNotification('Tarif Rp ${value.toInt()}/kWh berhasil dijadwalkan mulai $date.');
+        } else {
+          final reachable = SensorStreamService.instance.status.deviceReachable;
+          if (reachable) {
+            _showNotification('Tarif tersimpan di cloud. Menunggu konfirmasi dari perangkat...');
+          } else {
+            _showNotification('Tarif tersimpan di cloud. Perangkat sedang offline, akan diterapkan saat online.');
+          }
+        }
+        break;
+      case TariffWriteResult.demoNotSent:
+        _showNotification('Mode DEMO: tarif tidak dikirim ke perangkat nyata.', isWarning: true);
+        break;
+      case TariffWriteResult.permissionDenied:
+        _showNotification('Gagal mengubah tarif: Izin ditolak oleh server Firebase.', isWarning: true);
+        break;
+      case TariffWriteResult.timedOut:
+        _showNotification('Gagal mengirim tarif: batas waktu habis.', isWarning: true);
+        break;
+      case TariffWriteResult.invalidValue:
+        _showNotification('Nilai tarif tidak valid (harus lebih dari Rp 0).', isWarning: true);
+        break;
+      case TariffWriteResult.firebaseUnavailable:
+        _showNotification('Firebase belum siap. Periksa koneksi internet.', isWarning: true);
+        break;
+      case TariffWriteResult.failed:
+        _showNotification('Gagal menyimpan tarif ke cloud.', isWarning: true);
+        break;
+    }
+  }
+
+  Future<void> _handleCancelScheduledTariff() async {
+    if (!_isOwner) {
+      _showNotification('Hanya Owner perangkat yang berhak membatalkan jadwal tarif.', isWarning: true);
+      return;
+    }
+    final success = await SensorStreamService.instance.cancelScheduledTariff();
+    if (!mounted) return;
+    if (success) {
+      _showNotification('Jadwal perubahan tarif berhasil dibatalkan.');
+    }
   }
 
   Future<void> _openPowerLimitPicker() async {
+    if (!_isOwner) {
+      _showNotification('Hanya Owner perangkat yang berhak mengubah batas kapasitas daya.', isWarning: true);
+      return;
+    }
     const capacities = [450, 900, 1300, 2200, 3500, 4400, 5500, 7700];
 
     final selected = await showModalBottomSheet<int>(
@@ -436,186 +782,151 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  /// Dialog modal info status stream dan pengujian Firebase
+  /// Dialog modal info status stream telemetri nyata
   void _showStreamInfoModal() {
     final isFbReady = DefaultFirebaseOptions.isConfigured;
-    final isReceivingFb = SensorStreamService.instance.isReceivingRealFirebase;
 
     showModalBottomSheet(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (ctx) {
-        return StatefulBuilder(
-          builder: (context, setModalState) {
-            return Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 520),
-                child: Container(
-                  padding: const EdgeInsets.fromLTRB(22, 18, 22, 32),
-                  decoration: const BoxDecoration(
-                    color: Color(0xff0D1F3C),
-                    borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(22, 18, 22, 32),
+              decoration: const BoxDecoration(
+                color: Color(0xff0D1F3C),
+                borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 40,
+                      height: 4,
+                      decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(2),
+                      ),
+                    ),
                   ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  const SizedBox(height: 18),
+                  Row(
                     children: [
-                      Center(
-                        child: Container(
-                          width: 40,
-                          height: 4,
-                          decoration: BoxDecoration(
-                            color: Colors.white24,
-                            borderRadius: BorderRadius.circular(2),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-                      Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(10),
-                            decoration: BoxDecoration(
-                              color: const Color(0xff00D9A6).withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: const Icon(Icons.sensors_rounded, color: Color(0xff00D9A6)),
-                          ),
-                          const SizedBox(width: 14),
-                          const Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'Status Integrasi Sensor',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'PZEM-004T + ESP32 via Firebase RTDB',
-                                  style: TextStyle(color: Colors.white54, fontSize: 12),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 18),
-
-                      // Status Info Card
                       Container(
-                        padding: const EdgeInsets.all(14),
+                        padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: const Color(0xff071426),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(
-                            color: isReceivingFb
-                                ? const Color(0xff00D9A6)
-                                : Colors.amber.withValues(alpha: 0.3),
-                          ),
-                        ),
-                        child: Column(
-                          children: [
-                            _buildInfoRow(
-                              'Sumber Data',
-                              SensorStreamService.instance.streamSourceLabel,
-                              valueColor: isReceivingFb ? const Color(0xff00D9A6) : Colors.amber,
-                            ),
-                            const Divider(color: Colors.white12, height: 16),
-                            _buildInfoRow(
-                              'Konfigurasi Firebase',
-                              isFbReady ? 'Sudah Terpasang' : 'Belum Terisi (Dummy Keys)',
-                              valueColor: isFbReady ? const Color(0xff00D9A6) : Colors.orangeAccent,
-                            ),
-                            const Divider(color: Colors.white12, height: 16),
-                            _buildInfoRow(
-                              'Node RTDB Target',
-                              'devices/simetri_01/live',
-                              valueColor: Colors.cyanAccent,
-                            ),
-                            const Divider(color: Colors.white12, height: 16),
-                            _buildInfoRow(
-                              'Tegangan Saat Ini',
-                              '${_device.voltage.toStringAsFixed(1)} V',
-                            ),
-                            const Divider(color: Colors.white12, height: 16),
-                            _buildInfoRow(
-                              'Daya Aktif Saat Ini',
-                              '${_device.power.toStringAsFixed(1)} W',
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(height: 18),
-
-                      // Penjelasan Status IoT
-                      Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: Colors.blueAccent.withValues(alpha: 0.1),
+                          color: const Color(0xff00D9A6).withValues(alpha: 0.15),
                           borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: Colors.blueAccent.withValues(alpha: 0.2)),
                         ),
-                        child: const Row(
+                        child: const Icon(Icons.sensors_rounded, color: Color(0xff00D9A6)),
+                      ),
+                      const SizedBox(width: 14),
+                      const Expanded(
+                        child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(Icons.info_outline_rounded, color: Colors.lightBlueAccent, size: 20),
-                            SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                'ESP32 sedang dikembangkan oleh rekan magang. Simulator sensor aktif otomatis sehingga Anda tetap dapat menguji dashboard, visualizer, dan kalkulasi biaya.',
-                                style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
+                            Text(
+                              'Status Integrasi Telemetri',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                                fontWeight: FontWeight.bold,
                               ),
+                            ),
+                            SizedBox(height: 2),
+                            Text(
+                              'Data nyata PZEM-004T + ESP32 via Firebase RTDB',
+                              style: TextStyle(color: Colors.white54, fontSize: 12),
                             ),
                           ],
                         ),
                       ),
-                      const SizedBox(height: 18),
-
-                      // Tombol Uji Kirim Data Firebase
-                      if (isFbReady)
-                        SizedBox(
-                          width: double.infinity,
-                          child: ElevatedButton.icon(
-                            onPressed: () async {
-                              final success = await SensorStreamService.instance.sendTestPacketToFirebase();
-                              if (!context.mounted) return;
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  backgroundColor: const Color(0xff0D1F3C),
-                                  content: Text(
-                                    success
-                                        ? 'Data uji berhasil dikirim ke Firebase RTDB!'
-                                        : 'Gagal kirim ke Firebase. Periksa koneksi internet / rules.',
-                                    style: TextStyle(
-                                      color: success ? const Color(0xff00D9A6) : Colors.redAccent,
-                                    ),
-                                  ),
-                                ),
-                              );
-                              Navigator.pop(ctx);
-                            },
-                            icon: const Icon(Icons.cloud_upload_rounded),
-                            label: const Text('Kirim Data Uji ke Firebase'),
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: const Color(0xff00D9A6),
-                              foregroundColor: Colors.black,
-                              padding: const EdgeInsets.symmetric(vertical: 13),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                            ),
-                          ),
-                        ),
                     ],
                   ),
-                ),
+                  const SizedBox(height: 18),
+
+                  // Status Info Card
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: const Color(0xff071426),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: _status.deviceReachable
+                            ? const Color(0xff00D9A6)
+                            : Colors.amber.withValues(alpha: 0.4),
+                      ),
+                    ),
+                    child: Column(
+                      children: [
+                        _buildInfoRow(
+                          'Sumber Data',
+                          SensorStreamService.instance.sourceLabel,
+                          valueColor: _status.deviceReachable ? const Color(0xff00D9A6) : Colors.amber,
+                        ),
+                        const Divider(color: Colors.white12, height: 16),
+                        _buildInfoRow(
+                          'Status Perangkat',
+                          _status.badge,
+                          valueColor: _status == LiveStatus.live
+                              ? const Color(0xff00D9A6)
+                              : (_status == LiveStatus.demo ? Colors.purpleAccent : Colors.amber),
+                        ),
+                        const Divider(color: Colors.white12, height: 16),
+                        _buildInfoRow(
+                          'Konfigurasi Firebase',
+                          isFbReady ? 'Sudah Terpasang' : 'Belum Dikonfigurasi',
+                          valueColor: isFbReady ? const Color(0xff00D9A6) : Colors.orangeAccent,
+                        ),
+                        const Divider(color: Colors.white12, height: 16),
+                        _buildInfoRow(
+                          'Node RTDB Target',
+                          SensorStreamService.instance.rtdbLivePath,
+                          valueColor: Colors.cyanAccent,
+                        ),
+                        const Divider(color: Colors.white12, height: 16),
+                        _buildInfoRow(
+                          'Keterangan',
+                          _status.description,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+
+                  // Penjelasan Mode Pemantauan
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.blueAccent.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.blueAccent.withValues(alpha: 0.2)),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(Icons.info_outline_rounded, color: Colors.lightBlueAccent, size: 20),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            kDemoMode
+                                ? 'Aplikasi berjalan dalam mode DEMO eksplisit. Data yang ditampilkan adalah simulasi.'
+                                : 'Mode Pemantauan Nyata aktif. Tidak ada fallback otomatis ke data simulator. Nilai hanya ditampilkan jika telemetri valid diterima dari perangkat.',
+                            style: const TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
-            );
-          },
+            ),
+          ),
         );
       },
     );
@@ -641,8 +952,25 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// Badge status stream sensor (Realtime indicator)
   Widget _buildStreamStatusBadge() {
-    final isRealFb = SensorStreamService.instance.isReceivingRealFirebase;
-    final isStreaming = _isConnected && _devicePower;
+    final Color badgeColor;
+    switch (_status) {
+      case LiveStatus.live:
+        badgeColor = const Color(0xff00D9A6);
+        break;
+      case LiveStatus.demo:
+        badgeColor = Colors.purpleAccent;
+        break;
+      case LiveStatus.sensorStale:
+      case LiveStatus.sensorError:
+        badgeColor = Colors.orangeAccent;
+        break;
+      case LiveStatus.offline:
+        badgeColor = Colors.amber;
+        break;
+      case LiveStatus.noData:
+        badgeColor = Colors.white38;
+        break;
+    }
 
     return GestureDetector(
       onTap: _showStreamInfoModal,
@@ -653,59 +981,50 @@ class _HomeScreenState extends State<HomeScreen> {
           color: const Color(0xff10233F),
           borderRadius: BorderRadius.circular(14),
           border: Border.all(
-            color: isStreaming
-                ? (isRealFb ? const Color(0xff00D9A6) : Colors.amber.withValues(alpha: 0.6))
-                : Colors.white12,
-            width: 1,
+            color: _status.deviceReachable
+                ? badgeColor.withValues(alpha: 0.6)
+                : Colors.white.withValues(alpha: 0.1),
           ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.2),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
         ),
         child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: isStreaming
-                    ? (isRealFb ? const Color(0xff00D9A6) : Colors.amber)
-                    : Colors.white38,
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                isStreaming
-                    ? 'Stream: ${_device.streamSource}'
-                    : 'Stream: Sensor Offline (Hubungkan & Aktifkan Meter)',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
+            Row(
+              children: [
+                Container(
+                  width: 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: badgeColor,
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: badgeColor.withValues(alpha: 0.6),
+                        blurRadius: 4,
+                        spreadRadius: 1,
+                      ),
+                    ],
+                  ),
                 ),
-                overflow: TextOverflow.ellipsis,
-              ),
+                const SizedBox(width: 8),
+                Text(
+                  _status.badge,
+                  style: TextStyle(
+                    color: badgeColor,
+             
+             
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.08),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.tune_rounded, color: Colors.white70, size: 13),
-                  SizedBox(width: 4),
-                  Text('Info', style: TextStyle(color: Colors.white70, fontSize: 11)),
-                ],
+            Flexible(
+              child: Text(
+                SensorStreamService.instance.sourceLabel,
+                style: const TextStyle(color: Colors.white54, fontSize: 11),
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.right,
               ),
             ),
           ],
@@ -714,20 +1033,48 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _handleRefresh() async {
+    try {
+      await AuthService.instance.ensureAnonymousSession(forceRefresh: true);
+      final pairedId = await DeviceService.getPairedDeviceId();
+      final approval = await AccessApprovalService.instance.verifyDeviceAccess(pairedId, forceRefresh: true);
+      if (approval.isGranted && mounted) {
+        await DeviceService.saveUserRole(approval.role);
+        setState(() {
+          _isOwner = approval.isOwner;
+        });
+      }
+      SensorStreamService.instance.stopStreaming();
+      SensorStreamService.instance.startStreaming();
+      _initHistoryStreams();
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
-    final isWide = !Responsive.isMobile(context);
-
     return Scaffold(
       backgroundColor: const Color(0xff071426),
-      bottomNavigationBar: widget.isInsideShell ? null : _buildBottomNav(),
       body: SafeArea(
-        child: ResponsiveContainer(
-          maxWidth: 1050,
-          padding: EdgeInsets.symmetric(horizontal: isWide ? 24 : 14, vertical: isWide ? 20 : 12),
-          child: SingleChildScrollView(
-            physics: const BouncingScrollPhysics(),
-            child: isWide ? _buildTabletLayout() : _buildMobileLayout(),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 840),
+            child: RefreshIndicator(
+              color: const Color(0xff00D9A6),
+              backgroundColor: const Color(0xff0D1F3C),
+              onRefresh: _handleRefresh,
+              child: SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(parent: BouncingScrollPhysics()),
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    if (constraints.maxWidth >= 600) {
+                      return _buildTabletLayout();
+                    }
+                    return _buildMobileLayout();
+                  },
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -744,10 +1091,15 @@ class _HomeScreenState extends State<HomeScreen> {
         const HomeHeader(),
         const SizedBox(height: 14),
 
-        // Device Status Card dengan tombol "Hubungkan Perangkat"
+        // Device Status Card dengan switch relay & status telemetri nyata
         DeviceStatusCard(
           connected: _isConnected,
-          power: _devicePower,
+          reachable: _status.deviceReachable,
+          relayOn: _latestReading?.relayOutputState ?? false,
+          relayPending: _relayPending,
+          canControl: _isConnected && _status.deviceReachable && !kDemoMode,
+          statusLabel: _status.badge,
+          relayNote: _relayPending ? 'Menunggu konfirmasi perangkat...' : null,
           deviceId: DeviceService.deviceIdNotifier.value,
           onChanged: togglePower,
           onConnect: _openConnectSheet,
@@ -759,17 +1111,34 @@ class _HomeScreenState extends State<HomeScreen> {
         _buildStreamStatusBadge(),
         const SizedBox(height: 4),
 
-        TariffCard(
-          tariff: DeviceService.currentTariff,
-          activeDate: DeviceService.tariffActiveDate,
-          onTariffChanged: (value, date, note) {
-            DeviceService.updateTariff(value, date, note);
-            setState(() {});
+        ValueListenableBuilder<ScheduledTariff?>(
+          valueListenable: SensorStreamService.instance.scheduledTariffNotifier,
+          builder: (context, scheduledTariff, _) {
+            return ValueListenableBuilder<TariffSyncStatus>(
+              valueListenable: SensorStreamService.instance.tariffSyncNotifier,
+              builder: (context, syncStatus, _) {
+                return ValueListenableBuilder<double>(
+                  valueListenable: DeviceService.tariffNotifier,
+                  builder: (context, currentTariff, _) {
+                    return TariffCard(
+                      tariff: currentTariff,
+                      activeDate: DeviceService.tariffActiveDate,
+                      syncStatus: syncStatus,
+                      appliedTariff: _latestReading?.appliedTariffPerKwh,
+                      scheduledTariff: scheduledTariff,
+                      onTariffChanged: _handleTariffChanged,
+                      onCancelScheduled: _handleCancelScheduledTariff,
+                      isOwner: _isOwner,
+                    );
+                  },
+                );
+              },
+            );
           },
         ),
         const SizedBox(height: 14),
 
-        // ENLARGED MONITORING CARD (Mengenali state isConnected, isPowerOn, Hz, PF, & Batas MCB)
+        // ENLARGED MONITORING CARD
         MonitoringCard(
           voltage: _device.voltage,
           power: _device.power,
@@ -779,21 +1148,25 @@ class _HomeScreenState extends State<HomeScreen> {
           powerLimitVa: _device.powerLimitVa,
           onConfigureLimit: _openPowerLimitPicker,
           isConnected: _isConnected,
-          isPowerOn: _devicePower,
+          status: _status,
         ),
         const SizedBox(height: 18),
 
-        // SUMMARY HARIAN (Kalkulasi dinamis berdasarkan kWh x Tarif)
+        // SUMMARY HARIAN
         EnergySummaryCard(
           titleLeft: 'Total Pemakaian Hari Ini',
-          valueLeft: _isConnected ? '${_device.dailyEnergy.toStringAsFixed(2)} kWh' : '0 kWh',
+          valueLeft: _isConnected && _status.showsMeasurements
+              ? '${_device.dailyEnergy.toStringAsFixed(3)} kWh'
+              : '-- kWh',
           titleRight: 'Total Biaya Hari Ini',
-          valueRight: _isConnected ? _currencyFormatter.format(_device.dailyCost) : 'Rp 0',
-          badgeLeft: _isConnected
-              ? (_devicePower ? '↓ 12% hemat' : 'Meter Standby')
-              : 'Belum terhubung',
+          valueRight: _isConnected && _status.showsMeasurements
+              ? (_device.dailyCost != null ? _currencyFormatter.format(_device.dailyCost) : 'Rp --')
+              : 'Rp --',
+          badgeLeft: _isConnected ? _status.badge : 'Belum terhubung',
           badgeRight: _isConnected
-              ? (_devicePower ? 'Sesuai estimasi' : 'Data tersimpan')
+              ? (_latestReading?.appliedTariffPerKwh != null
+                  ? 'Tarif Rp ${_latestReading!.appliedTariffPerKwh!.toInt()}/kWh'
+                  : 'Tarif belum dikonfirmasi')
               : 'Belum ada data',
         ),
         const SizedBox(height: 14),
@@ -801,25 +1174,31 @@ class _HomeScreenState extends State<HomeScreen> {
         DailyEnergyChart(
           data: _isConnected ? _device.dailyHistory : const [],
           isConnected: _isConnected,
+          deviceId: DeviceService.deviceIdNotifier.value,
+          liveTodayEnergy: _isConnected ? _device.dailyEnergy : null,
+          liveTodayCost: _isConnected ? _device.dailyCost : null,
         ),
         const SizedBox(height: 18),
 
-        // SUMMARY BULANAN (Kalkulasi dinamis berdasarkan kWh x Tarif)
+        // SUMMARY BULANAN
         EnergySummaryCard(
           titleLeft: 'Total Pemakaian Bulan Ini',
-          valueLeft: _isConnected ? '${_device.monthlyEnergy.toStringAsFixed(1)} kWh' : '0 kWh',
+          valueLeft: _isConnected && _status.showsMeasurements
+              ? '${_device.monthlyEnergy.toStringAsFixed(3)} kWh'
+              : '-- kWh',
           titleRight: 'Total Biaya Bulan Ini',
-          valueRight: _isConnected ? _currencyFormatter.format(_device.monthlyCost) : 'Rp 0',
-          badgeLeft: _isConnected
-              ? (_devicePower ? 'Stabil' : 'OFF (Standby)')
-              : 'Belum terhubung',
-          badgeRight: _isConnected
-              ? (_devicePower ? 'Sesuai estimasi' : 'Data tersimpan')
-              : 'Belum ada data',
+          valueRight: _isConnected && _status.showsMeasurements
+              ? (_device.monthlyCost != null ? _currencyFormatter.format(_device.monthlyCost) : 'Rp --')
+              : 'Rp --',
+          badgeLeft: _isConnected ? _status.badge : 'Belum terhubung',
+          badgeRight: _isConnected ? 'Target Anggaran' : 'Belum ada data',
         ),
         const SizedBox(height: 14),
 
-        MonthlyEnergyChart(data: _device.monthlyEnergyHistory),
+        MonthlyEnergyChart(
+          data: _device.monthlyEnergyHistory,
+          isConnected: _isConnected,
+        ),
         const SizedBox(height: 24),
       ],
     );
@@ -845,7 +1224,12 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   DeviceStatusCard(
                     connected: _isConnected,
-                    power: _devicePower,
+                    reachable: _status.deviceReachable,
+                    relayOn: _latestReading?.relayOutputState ?? false,
+                    relayPending: _relayPending,
+                    canControl: _isConnected && _status.deviceReachable && !kDemoMode,
+                    statusLabel: _status.badge,
+                    relayNote: _relayPending ? 'Menunggu konfirmasi perangkat...' : null,
                     deviceId: DeviceService.deviceIdNotifier.value,
                     onChanged: togglePower,
                     onConnect: _openConnectSheet,
@@ -856,12 +1240,29 @@ class _HomeScreenState extends State<HomeScreen> {
                   _buildStreamStatusBadge(),
                   const SizedBox(height: 6),
 
-                  TariffCard(
-                    tariff: DeviceService.currentTariff,
-                    activeDate: DeviceService.tariffActiveDate,
-                    onTariffChanged: (value, date, note) {
-                      DeviceService.updateTariff(value, date, note);
-                      setState(() {});
+                  ValueListenableBuilder<ScheduledTariff?>(
+                    valueListenable: SensorStreamService.instance.scheduledTariffNotifier,
+                    builder: (context, scheduledTariff, _) {
+                      return ValueListenableBuilder<TariffSyncStatus>(
+                        valueListenable: SensorStreamService.instance.tariffSyncNotifier,
+                        builder: (context, syncStatus, _) {
+                          return ValueListenableBuilder<double>(
+                            valueListenable: DeviceService.tariffNotifier,
+                            builder: (context, currentTariff, _) {
+                              return TariffCard(
+                                tariff: currentTariff,
+                                activeDate: DeviceService.tariffActiveDate,
+                                syncStatus: syncStatus,
+                                appliedTariff: _latestReading?.appliedTariffPerKwh,
+                                scheduledTariff: scheduledTariff,
+                                onTariffChanged: _handleTariffChanged,
+                                onCancelScheduled: _handleCancelScheduledTariff,
+                                isOwner: _isOwner,
+                              );
+                            },
+                          );
+                        },
+                      );
                     },
                   ),
                   const SizedBox(height: 16),
@@ -875,28 +1276,32 @@ class _HomeScreenState extends State<HomeScreen> {
                     powerLimitVa: _device.powerLimitVa,
                     onConfigureLimit: _openPowerLimitPicker,
                     isConnected: _isConnected,
-                    isPowerOn: _devicePower,
+                    status: _status,
                   ),
                 ],
               ),
             ),
             const SizedBox(width: 20),
 
-            // Right Column: Energy Charts & Analytics
+            // Right Column: Summary & Analytics Charts
             Expanded(
-              flex: 5,
+              flex: 7,
               child: Column(
                 children: [
                   EnergySummaryCard(
                     titleLeft: 'Total Pemakaian Hari Ini',
-                    valueLeft: _isConnected ? '${_device.dailyEnergy.toStringAsFixed(2)} kWh' : '0 kWh',
+                    valueLeft: _isConnected && _status.showsMeasurements
+                        ? '${_device.dailyEnergy.toStringAsFixed(3)} kWh'
+                        : '-- kWh',
                     titleRight: 'Total Biaya Hari Ini',
-                    valueRight: _isConnected ? _currencyFormatter.format(_device.dailyCost) : 'Rp 0',
-                    badgeLeft: _isConnected
-                        ? (_devicePower ? '↓ 12% hemat' : 'Meter Standby')
-                        : 'Belum terhubung',
+                    valueRight: _isConnected && _status.showsMeasurements
+                        ? (_device.dailyCost != null ? _currencyFormatter.format(_device.dailyCost) : 'Rp --')
+                        : 'Rp --',
+                    badgeLeft: _isConnected ? _status.badge : 'Belum terhubung',
                     badgeRight: _isConnected
-                        ? (_devicePower ? 'Sesuai estimasi' : 'Data tersimpan')
+                        ? (_latestReading?.appliedTariffPerKwh != null
+                            ? 'Tarif Rp ${_latestReading!.appliedTariffPerKwh!.toInt()}/kWh'
+                            : 'Tarif belum dikonfirmasi')
                         : 'Belum ada data',
                   ),
                   const SizedBox(height: 16),
@@ -904,24 +1309,30 @@ class _HomeScreenState extends State<HomeScreen> {
                   DailyEnergyChart(
                     data: _isConnected ? _device.dailyHistory : const [],
                     isConnected: _isConnected,
+                    deviceId: DeviceService.deviceIdNotifier.value,
+                    liveTodayEnergy: _isConnected ? _device.dailyEnergy : null,
+                    liveTodayCost: _isConnected ? _device.dailyCost : null,
                   ),
                   const SizedBox(height: 16),
 
                   EnergySummaryCard(
                     titleLeft: 'Total Pemakaian Bulan Ini',
-                    valueLeft: _isConnected ? '${_device.monthlyEnergy.toStringAsFixed(1)} kWh' : '0 kWh',
+                    valueLeft: _isConnected && _status.showsMeasurements
+                        ? '${_device.monthlyEnergy.toStringAsFixed(3)} kWh'
+                        : '-- kWh',
                     titleRight: 'Total Biaya Bulan Ini',
-                    valueRight: _isConnected ? _currencyFormatter.format(_device.monthlyCost) : 'Rp 0',
-                    badgeLeft: _isConnected
-                        ? (_devicePower ? 'Stabil' : 'OFF (Standby)')
-                        : 'Belum terhubung',
-                    badgeRight: _isConnected
-                        ? (_devicePower ? 'Sesuai estimasi' : 'Data tersimpan')
-                        : 'Belum ada data',
+                    valueRight: _isConnected && _status.showsMeasurements
+                        ? (_device.monthlyCost != null ? _currencyFormatter.format(_device.monthlyCost) : 'Rp --')
+                        : 'Rp --',
+                    badgeLeft: _isConnected ? _status.badge : 'Belum terhubung',
+                    badgeRight: _isConnected ? 'Target Anggaran' : 'Belum ada data',
                   ),
                   const SizedBox(height: 16),
 
-                  MonthlyEnergyChart(data: _device.monthlyEnergyHistory),
+                  MonthlyEnergyChart(
+          data: _device.monthlyEnergyHistory,
+          isConnected: _isConnected,
+        ),
                 ],
               ),
             ),
@@ -929,46 +1340,6 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         const SizedBox(height: 24),
       ],
-    );
-  }
-
-  Widget _buildBottomNav() {
-    return Container(
-      decoration: const BoxDecoration(
-        color: Color(0xff071426),
-        border: Border(top: BorderSide(color: Color(0xff00D9A6), width: 1.0)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: Container(
-          height: 60,
-          padding: const EdgeInsets.symmetric(horizontal: 30),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              // Home Icon (Active)
-              IconButton(
-                icon: const Icon(Icons.home_rounded, color: Color(0xffffc400), size: 28),
-                onPressed: () {},
-              ),
-              // Energy Icon
-              IconButton(
-                icon: const Icon(Icons.bolt_rounded, color: Colors.white54, size: 28),
-                onPressed: () {
-                  if (widget.onNavigateToTab != null) {
-                    widget.onNavigateToTab!(1);
-                  } else {
-                    Navigator.pushReplacement(
-                      context,
-                      MaterialPageRoute(builder: (context) => const EnergyScreen()),
-                    );
-                  }
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 }

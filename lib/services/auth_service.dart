@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'device_service.dart';
 import 'sensor_stream_service.dart';
@@ -52,8 +53,124 @@ class AuthService {
   /// Pengguna yang sedang login saat ini
   User? get currentUser => _auth?.currentUser;
 
-  /// Apakah pengguna sudah login
+  /// UID pengguna aktif saat ini
+  String? get currentUid => currentUser?.uid;
+
+  /// Apakah pengguna sudah memiliki sesi login aktif
   bool get isLoggedIn => currentUser != null;
+
+  Future<User?>? _inFlightSession;
+
+  // ----------------------------------------------------
+  // SESI ANONIM OTOMATIS (PERSISTEN)
+  // ----------------------------------------------------
+  /// Memastikan sesi pengguna aktif tanpa memaksa pendaftaran/login akun manual.
+  /// - Jika sudah ada sesi aktif sebelumnya, sesi tersebut dipulihkan (UID TIDAK BERUBAH).
+  /// - Menghindari race condition dan tidak membuat UID baru jika sesi sedang dimuat dari disk.
+  /// - Secara otomatis me-refresh token jika token kadaluarsa (misal setelah app ditinggal semalaman).
+  Future<User?> ensureAnonymousSession({bool forceRefresh = false}) async {
+    if (_inFlightSession != null) {
+      final user = await _inFlightSession;
+      if (user != null && forceRefresh) {
+        try {
+          await user.getIdToken(true);
+        } catch (_) {}
+      }
+      return user;
+    }
+    _inFlightSession = _resolveAnonymousSession();
+    try {
+      final user = await _inFlightSession;
+      if (user != null) {
+        try {
+          await user.getIdToken(forceRefresh);
+        } catch (_) {}
+      }
+      return user;
+    } finally {
+      _inFlightSession = null;
+    }
+  }
+
+  static const String _keyPersistentUid = 'simetri_persistent_uid';
+
+  /// Mengambil UID tersimpan secara persisten bahkan saat Firebase Auth sedang offline/handshake
+  Future<String?> getPersistentUid() async {
+    final direct = currentUid;
+    if (direct != null && direct.isNotEmpty) return direct;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_keyPersistentUid);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<User?> _resolveAnonymousSession() async {
+    final auth = _auth;
+    if (auth == null) {
+      throw const AuthException(
+        'Layanan Firebase belum terhubung. Periksa konfigurasi proyek Firebase.',
+      );
+    }
+
+    // 1. Cek sesi lokal yang sudah tersimpan di memori
+    var existingUser = auth.currentUser;
+    if (existingUser != null) {
+      debugPrint('AuthService: Sesi aktif ditemukan di memori (UID: ${existingUser.uid})');
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_keyPersistentUid, existingUser.uid);
+      } catch (_) {}
+      return existingUser;
+    }
+
+    // 2. Beri waktu Firebase Auth memulihkan sesi dari penyimpanan lokal Android jika sedang cold start.
+    // authStateChanges() di Android butuh sesaat membaca & mendekripsi token dari disk.
+    try {
+      final restoredUser = await auth
+          .authStateChanges()
+          .where((user) => user != null)
+          .first
+          .timeout(const Duration(seconds: 6));
+      if (restoredUser != null) {
+        debugPrint('AuthService: Sesi berhasil dipulihkan dari authStateChanges (UID: ${restoredUser.uid})');
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(_keyPersistentUid, restoredUser.uid);
+        } catch (_) {}
+        return restoredUser;
+      }
+    } catch (_) {
+      // Timeout: belum ada sesi tersimpan di disk atau token kadaluarsa
+    }
+
+    if (auth.currentUser != null) {
+      return auth.currentUser;
+    }
+
+    // 3. Jika belum ada sesi sama sekali, buat sesi anonim baru ke Firebase
+    try {
+      debugPrint('AuthService: Membuat sesi anonim Firebase baru...');
+      final credential = await auth.signInAnonymously();
+      final newUser = credential.user;
+      if (newUser == null) {
+        throw const AuthException('Gagal mendapatkan identitas anonim dari Firebase.');
+      }
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_keyPersistentUid, newUser.uid);
+      } catch (_) {}
+      debugPrint('AuthService: Sesi anonim aktif berhasil dibuat (UID: ${newUser.uid})');
+      return newUser;
+    } on FirebaseAuthException catch (e) {
+      debugPrint('AuthService.signInAnonymously error: ${e.code} - ${e.message}');
+      throw AuthException(getReadableErrorMessage(e.code));
+    } catch (e) {
+      debugPrint('AuthService.signInAnonymously unknown error: $e');
+      throw const AuthException('Gagal membuat sesi autentikasi otomatis. Periksa jaringan Anda.');
+    }
+  }
 
   // ----------------------------------------------------
   // MASUK (LOGIN)
@@ -151,13 +268,11 @@ class AuthService {
   /// 4. Memanggil Firebase signOut.
   Future<void> signOut() async {
     try {
-      // 1. Hentikan listener perangkat IoT & timer simulasi
+      // 1. Hentikan listener perangkat IoT
       SensorStreamService.instance.stopStreaming();
-      SensorStreamService.instance.pauseStreamingToZero();
 
       // 2. Bersihkan status koneksi lokal pengguna
       await DeviceService.saveConnectionState(false);
-      await DeviceService.saveDevicePower(false);
 
       // 3. Logout dari sesi Firebase jika tersedia
       final auth = _auth;

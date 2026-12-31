@@ -3,6 +3,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/device_data.dart';
 import '../models/tariff_history.dart';
+import 'live_status.dart';
+import 'sensor_stream_service.dart';
 
 /// Preset Golongan Tarif Resmi PLN
 class PlnTariffPreset {
@@ -22,13 +24,17 @@ class PlnTariffPreset {
 }
 class DeviceService {
   static const String _keyConnected = 'simetri_is_connected';
-  static const String _keyPower = 'simetri_device_power';
   static const String _keyPowerLimit = 'simetri_power_limit_va';
   static const String _keyMonthlyBudget = 'simetri_monthly_budget_rp';
+  static const String _keyBudgetAutoCutoff = 'simetri_budget_auto_cutoff';
   static const String _keyBiometricEnabled = 'simetri_biometric_enabled';
   static const String _keyHasOnboarded = 'simetri_has_onboarded';
   static const String _keyDeviceId = 'simetri_paired_device_id';
-  static const String defaultDeviceId = 'simetri_01';
+  static const String _keyTariff = 'simetri_current_tariff';
+  static const String _keyTariffDate = 'simetri_tariff_active_date';
+  static const String _keyExplicitlyDisconnected = 'simetri_explicitly_disconnected';
+  static const String _keySavedRole = 'simetri_saved_role';
+  static const String defaultDeviceId = 'SIMETRI_ESP32_001';
 
   // =========================
   // PRESET RESMI PLN INDONESIA
@@ -75,9 +81,28 @@ class DeviceService {
   // DATA TARIF AKTIF
   // =========================
 
-  static double currentTariff = 1352;
+  // Notifier tarif reaktif global agar UI langsung ter-update otomatis saat
+  // tarif diubah oleh pemilik atau diterima dari perangkat cloud.
+  static final ValueNotifier<double> tariffNotifier = ValueNotifier<double>(1352.0);
+  static double get currentTariff => tariffNotifier.value;
+  static set currentTariff(double val) => tariffNotifier.value = val;
+
   static String tariffActiveDate = "08 Oktober 2026";
   static String tariffNote = "Penyesuaian tarif awal";
+
+  /// Inisialisasi tarif dari penyimpanan persisten lokal
+  static Future<double> initTariff() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedTariff = prefs.getDouble(_keyTariff);
+    final savedDate = prefs.getString(_keyTariffDate);
+    if (savedTariff != null && savedTariff > 0) {
+      tariffNotifier.value = savedTariff;
+    }
+    if (savedDate != null && savedDate.isNotEmpty) {
+      tariffActiveDate = savedDate;
+    }
+    return tariffNotifier.value;
+  }
 
   // =========================
   // RIWAYAT PERUBAHAN TARIF
@@ -96,20 +121,69 @@ class DeviceService {
   // UPDATE TARIF
   // =========================
 
+  /// Memperbarui tarif listrik dan menyimpannya ke preferensi lokal
   static void updateTariff(double newTariff, String date, String note) {
+    final old = tariffNotifier.value;
     tariffHistory.insert(
       0,
       TariffHistory(
-        oldTariff: currentTariff,
+        oldTariff: old,
         newTariff: newTariff,
         date: date,
         note: note.isEmpty ? "Pembaruan tarif manual" : note,
       ),
     );
 
-    currentTariff = newTariff;
+    tariffNotifier.value = newTariff;
     tariffActiveDate = date;
     tariffNote = note;
+
+    SharedPreferences.getInstance().then((prefs) {
+      prefs.setDouble(_keyTariff, newTariff);
+      prefs.setString(_keyTariffDate, date);
+    });
+  }
+
+  /// Memperbarui tarif dari konfigurasi cloud (control/tariff_per_kwh atau live/tariff_per_kwh).
+  /// Menjamin bahwa seluruh rekan/anggota yang terhubung ke perangkat ini otomatis tersinkronkan.
+  static void setTariffFromCloud(double newTariff, {String? date}) {
+    if (newTariff <= 0) return;
+    if ((tariffNotifier.value - newTariff).abs() > 0.01) {
+      final old = tariffNotifier.value;
+      tariffNotifier.value = newTariff;
+      if (date != null && date.isNotEmpty) {
+        tariffActiveDate = date;
+      }
+      tariffHistory.insert(
+        0,
+        TariffHistory(
+          oldTariff: old,
+          newTariff: newTariff,
+          date: tariffActiveDate,
+          note: "Disinkronkan dari perangkat cloud",
+        ),
+      );
+
+      SharedPreferences.getInstance().then((prefs) {
+        prefs.setDouble(_keyTariff, newTariff);
+        if (date != null) prefs.setString(_keyTariffDate, date);
+      });
+    }
+  }
+
+  /// Memperbarui tarif atau menjadwalkannya di Firebase Cloud
+  static Future<TariffWriteResult> updateTariffAsync(
+    double newTariff,
+    String date,
+    String note, {
+    DateTime? effectiveDate,
+  }) async {
+    return await SensorStreamService.instance.scheduleOrApplyTariff(
+      newTariff: newTariff,
+      effectiveDate: effectiveDate ?? DateTime.now(),
+      dateLabel: date,
+      note: note,
+    );
   }
 
   // =========================
@@ -119,14 +193,18 @@ class DeviceService {
   /// Notifier status koneksi reaktif agar seluruh layar (Home, Analisis Energi, dsb.)
   /// selalu 100% sinkron secara instan (0 ms).
   static final ValueNotifier<bool> connectionNotifier = ValueNotifier<bool>(false);
-  static final ValueNotifier<bool> powerNotifier = ValueNotifier<bool>(true);
   static final ValueNotifier<double> budgetNotifier = ValueNotifier<double>(300000.0);
+  static final ValueNotifier<bool> budgetAutoCutoffNotifier = ValueNotifier<bool>(false);
   static final ValueNotifier<String> deviceIdNotifier = ValueNotifier<String>(defaultDeviceId);
+  static final ValueNotifier<String> userRoleNotifier = ValueNotifier<String>('member');
 
   /// Ambil Kode / ID Perangkat ESP32 yang terhubung
   static Future<String> getPairedDeviceId() async {
     final prefs = await SharedPreferences.getInstance();
-    final deviceId = prefs.getString(_keyDeviceId) ?? defaultDeviceId;
+    final savedId = prefs.getString(_keyDeviceId);
+    final deviceId = (savedId == null || savedId.isEmpty || savedId == 'simetri_01')
+        ? defaultDeviceId
+        : savedId;
     if (deviceIdNotifier.value != deviceId) {
       deviceIdNotifier.value = deviceId;
     }
@@ -139,6 +217,7 @@ class DeviceService {
     if (cleanId.isEmpty) return;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyDeviceId, cleanId);
+    await prefs.setBool(_keyExplicitlyDisconnected, false);
     deviceIdNotifier.value = cleanId;
   }
 
@@ -146,10 +225,39 @@ class DeviceService {
   static Future<void> clearPairedDevice() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_keyDeviceId);
+    await prefs.setBool(_keyExplicitlyDisconnected, true);
     await saveConnectionState(false);
-    await saveDevicePower(false);
     deviceIdNotifier.value = defaultDeviceId;
   }
+
+  /// Cek apakah pengguna sengaja memutuskan perangkat (sehingga tidak auto-reconnect)
+  static Future<bool> isExplicitlyDisconnected() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_keyExplicitlyDisconnected) ?? false;
+  }
+
+  static Future<void> setExplicitlyDisconnected(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyExplicitlyDisconnected, value);
+  }
+
+  /// Simpan & ambil role pengguna yang terverifikasi (owner / member)
+  static Future<void> saveUserRole(String role) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_keySavedRole, role);
+    userRoleNotifier.value = role;
+  }
+
+  static Future<String> getUserRole() async {
+    final prefs = await SharedPreferences.getInstance();
+    final role = prefs.getString(_keySavedRole) ?? 'member';
+    if (userRoleNotifier.value != role) {
+      userRoleNotifier.value = role;
+    }
+    return role;
+  }
+
+  static bool get isCurrentOwner => userRoleNotifier.value.toLowerCase() == 'owner';
 
   /// Cek apakah pengguna sebelumnya sudah pernah menghubungkan perangkat
   static Future<bool> isDeviceConnected() async {
@@ -168,22 +276,8 @@ class DeviceService {
     connectionNotifier.value = connected;
   }
 
-  /// Cek status saklar daya terakhir kali
-  static Future<bool> getDevicePower() async {
-    final prefs = await SharedPreferences.getInstance();
-    final power = prefs.getBool(_keyPower) ?? true;
-    if (powerNotifier.value != power) {
-      powerNotifier.value = power;
-    }
-    return power;
-  }
-
-  /// Simpan status saklar daya & picu notifier reaktif
-  static Future<void> saveDevicePower(bool power) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_keyPower, power);
-    powerNotifier.value = power;
-  }
+  // CATATAN: status saklar/relay TIDAK disimpan secara lokal. Status relay hanya
+  // berasal dari telemetri perangkat (`relay_output_state`), bukan dari preferensi.
 
   // =========================
   // PERSISTENSI DAYA KONTRAK PLN & BUDGET
@@ -214,6 +308,21 @@ class DeviceService {
     budgetNotifier.value = budgetRp;
   }
 
+  static Future<bool> getBudgetAutoCutoff() async {
+    final prefs = await SharedPreferences.getInstance();
+    final enabled = prefs.getBool(_keyBudgetAutoCutoff) ?? false;
+    if (budgetAutoCutoffNotifier.value != enabled) {
+      budgetAutoCutoffNotifier.value = enabled;
+    }
+    return enabled;
+  }
+
+  static Future<void> saveBudgetAutoCutoff(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyBudgetAutoCutoff, enabled);
+    budgetAutoCutoffNotifier.value = enabled;
+  }
+
   static Future<bool> isBiometricEnabled() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getBool(_keyBiometricEnabled) ?? true;
@@ -239,24 +348,21 @@ class DeviceService {
   // =========================
 
   Future<DeviceData> connectDevice({int powerLimitVa = 1300, double monthlyBudgetRp = 300000}) async {
-    await Future.delayed(const Duration(milliseconds: 500));
+    await setExplicitlyDisconnected(false);
     await saveConnectionState(true);
-    await saveDevicePower(true);
 
     return getDeviceData(
       isConnected: true,
-      isPowerOn: true,
       powerLimitVa: powerLimitVa,
       monthlyBudgetRp: monthlyBudgetRp,
     );
   }
 
-  /// Menghasilkan data device sesuai kondisi koneksi dan status saklar daya.
-  /// Jika perangkat OFF, data pembacaan real-time (tegangan, arus, daya, frekuensi, PF) menjadi 0,
-  /// sedangkan data akumulasi pemakaian energi tetap tersimpan.
+  /// Menghasilkan kerangka data device. TIDAK memuat angka contoh/dummy:
+  /// semua pengukuran 0 dan histori kosong sampai telemetri nyata diterima.
+  /// Status (offline/stale/error/live) ditentukan terpisah oleh `LiveStatus`.
   static DeviceData getDeviceData({
     required bool isConnected,
-    required bool isPowerOn,
     int powerLimitVa = 1300,
     double monthlyBudgetRp = 300000,
   }) {
@@ -269,25 +375,27 @@ class DeviceService {
 
     return DeviceData(
       isConnected: true,
-      connectionType: "WiFi",
-      // Saat perangkat OFF, pembacaan sensor real-time berhenti (0)
-      voltage: isPowerOn ? 221.0 : 0.0,
-      current: isPowerOn ? 0.1 : 0.0,
-      power: isPowerOn ? 14.2 : 0.0,
-      frequency: isPowerOn ? 50.0 : 0.0,
-      powerFactor: isPowerOn ? 0.98 : 0.0,
+      connectionType: 'WiFi',
+      voltage: 0.0,
+      current: 0.0,
+      power: 0.0,
+      frequency: 0.0,
+      powerFactor: 0.0,
       powerLimitVa: powerLimitVa,
       monthlyBudgetRp: monthlyBudgetRp,
-      // Data akumulasi tetap tersimpan sampai titik dimatikan
-      dailyEnergy: 42.5,
-      dailyCost: 64000,
-      monthlyEnergy: 125,
-      monthlyCost: 54500,
-      yearlyEnergy: 825,
-      monthlyEnergyHistory: const [62, 67, 70, 65, 62, 67, 63, 67, 68, 70, 66, 75],
-      monthlyCostHistory: const [
-        54.5, 54.5, 54.5, 54.5, 54.5, 54.5, 54.5, 54.5, 54.5, 54.5, 54.5, 54.5
-      ],
+      dailyEnergy: 0.0,
+      dailyCost: null,
+      monthlyEnergy: 0.0,
+      monthlyCost: null,
+      yearlyEnergy: 0.0,
+      isLiveStream: false,
+      streamSource: 'Menunggu data perangkat',
+      isSensorValid: false,
+      isSensorStale: true,
+      sensorStatusMessage: 'Belum ada data dari perangkat',
+      dailyHistory: const [],
+      monthlyEnergyHistory: const [],
+      monthlyCostHistory: const [],
     );
   }
 }

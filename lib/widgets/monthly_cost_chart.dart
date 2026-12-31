@@ -24,16 +24,29 @@ class MonthlyCostChart extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Normalisasi: jika data dalam Rupiah penuh (> 1000, misal 83.824),
-    // konversikan ke satuan 'K' (ribu) agar sesuai dengan skala sumbu Y (0 - 180K)
-    final normalizedData = data.map((val) => val > 1000 ? val / 1000 : val).toList();
+    final bool isEmpty = data.isEmpty || data.every((e) => e <= 0.0);
+    final double maxCost = isEmpty ? 0.0 : data.reduce((a, b) => a > b ? a : b);
 
-    // Hitung maxY dinamis agar bar selalu proporsional dan tidak pernah overflow
-    final maxVal = normalizedData.isEmpty ? 100.0 : normalizedData.reduce((a, b) => a > b ? a : b);
-    final double maxY = maxVal > 150 ? ((maxVal / 20).ceil() * 20 + 20).toDouble() : 180.0;
-    final double interval = maxY > 200 ? 50.0 : 20.0;
+    // Selalu gunakan skala 'K' (ribu) standar rumah tangga
+    final normalizedData = data.map((val) => val / 1000.0).toList();
+    final double normMax = maxCost / 1000.0;
 
-    final bool isEmpty = normalizedData.isEmpty || normalizedData.every((e) => e == 0);
+    // Hitung maxY dan interval dinamis dengan basis standar rumah tangga (0 - 150 Ribu Rp)
+    final double maxY;
+    final double interval;
+    if (isEmpty || normMax <= 150.0) {
+      maxY = 150.0;
+      interval = 30.0;
+    } else if (normMax <= 300.0) {
+      maxY = 300.0;
+      interval = 60.0;
+    } else if (normMax <= 600.0) {
+      maxY = 600.0;
+      interval = 100.0;
+    } else {
+      maxY = ((normMax * 1.25 / 50).ceil() * 50).toDouble();
+      interval = (maxY / 5).ceilToDouble();
+    }
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -78,13 +91,17 @@ class MonthlyCostChart extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          const Text('Rp (dalam ribuan)', style: TextStyle(color: Colors.white70, fontSize: 11)),
+          const Text(
+            'Rp (dalam ribuan)',
+            style: TextStyle(color: Colors.white70, fontSize: 11),
+          ),
           const SizedBox(height: 12),
 
-          // Bar Chart with ClipRect to prevent bar bleeding
+          // Bar Chart with Top Padding to prevent label clipping
           SizedBox(
             height: 240,
-            child: ClipRect(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 10, right: 8),
               child: BarChart(
                 BarChartData(
                   maxY: maxY,
@@ -99,13 +116,16 @@ class MonthlyCostChart extends StatelessWidget {
                         FlLine(color: const Color(0xff2A4365), strokeWidth: 1.0),
                   ),
                   barTouchData: BarTouchData(
-                    enabled: true,
+                    enabled: !isEmpty,
                     touchTooltipData: BarTouchTooltipData(
                       getTooltipItem: (group, groupIndex, rod, rodIndex) {
                         final monthName = (group.x >= 0 && group.x < _months.length)
                             ? _months[group.x]
                             : '';
-                        final actualCost = (rod.toY * 1000).toInt();
+                        // Ambil biaya riil dari data asli
+                        final actualCost = (group.x >= 0 && group.x < data.length)
+                            ? data[group.x].round()
+                            : (rod.toY * 1000).round();
                         final formatted = NumberFormat('#,###', 'id_ID').format(actualCost);
                         return BarTooltipItem(
                           '$monthName\nRp $formatted',
@@ -127,6 +147,9 @@ class MonthlyCostChart extends StatelessWidget {
                         interval: interval,
                         reservedSize: 38,
                         getTitlesWidget: (value, meta) {
+                          if (value < 0 || value > maxY + (interval * 0.1)) {
+                            return const SizedBox();
+                          }
                           final valInt = value.toInt();
                           final text = valInt == 0 ? '0' : '${valInt}K';
                           return Text(
@@ -162,11 +185,15 @@ class MonthlyCostChart extends StatelessWidget {
                           toY: entry.value,
                           width: 11,
                           borderRadius: BorderRadius.circular(4),
-                          gradient: const LinearGradient(
-                            colors: [Color(0xff00D9A6), Color(0xff007BFF)],
-                            begin: Alignment.bottomCenter,
-                            end: Alignment.topCenter,
-                          ),
+                          gradient: !isEmpty && entry.value > 0
+                              ? const LinearGradient(
+                                  colors: [Color(0xff00D9A6), Color(0xff007BFF)],
+                                  begin: Alignment.bottomCenter,
+                                  end: Alignment.topCenter,
+                                )
+                              : const LinearGradient(
+                                  colors: [Colors.white10, Colors.white12],
+                                ),
                         ),
                       ],
                     );

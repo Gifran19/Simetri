@@ -1,9 +1,12 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'home_screen.dart';
 import '../models/yearly_energy_data.dart';
 import '../services/device_service.dart';
 import '../services/energy_database_service.dart';
+import '../services/live_status.dart';
+import '../services/sensor_stream_service.dart';
 import '../utils/responsive.dart';
 import '../widgets/energy_analysis_summary.dart';
 import '../widgets/monthly_energy_chart.dart';
@@ -26,13 +29,17 @@ class EnergyScreen extends StatefulWidget {
 class _EnergyScreenState extends State<EnergyScreen> {
   final EnergyDatabaseService _dbService = EnergyDatabaseService();
 
-  List<int> _availableYears = [2026, 2025, 2024];
-  int _selectedYear = 2026;
+  List<int> _availableYears = kDemoMode ? [2026, 2025, 2024] : [DateTime.now().year];
+  int _selectedYear = DateTime.now().year;
   late YearlyEnergyData _yearData;
   double _monthlyBudget = 300000;
+  bool _autoCutoff = false;
   bool _isConnected = false;
+  bool _isOwner = false;
 
   bool _loadingData = false;
+  String? _fetchError;
+  StreamSubscription<YearlyEnergyData>? _yearlySub;
 
   @override
   void initState() {
@@ -41,12 +48,19 @@ class _EnergyScreenState extends State<EnergyScreen> {
     _loadAvailableYears();
     DeviceService.connectionNotifier.addListener(_onConnectionChanged);
     DeviceService.budgetNotifier.addListener(_onBudgetChanged);
+    DeviceService.budgetAutoCutoffNotifier.addListener(_onAutoCutoffChanged);
+    DeviceService.deviceIdNotifier.addListener(_onDeviceIdChanged);
+    DeviceService.userRoleNotifier.addListener(_onUserRoleChanged);
   }
 
   @override
   void dispose() {
+    _yearlySub?.cancel();
     DeviceService.connectionNotifier.removeListener(_onConnectionChanged);
     DeviceService.budgetNotifier.removeListener(_onBudgetChanged);
+    DeviceService.budgetAutoCutoffNotifier.removeListener(_onAutoCutoffChanged);
+    DeviceService.deviceIdNotifier.removeListener(_onDeviceIdChanged);
+    DeviceService.userRoleNotifier.removeListener(_onUserRoleChanged);
     super.dispose();
   }
 
@@ -56,14 +70,22 @@ class _EnergyScreenState extends State<EnergyScreen> {
       if (connected) {
         _loadAvailableYears();
       } else {
+        _yearlySub?.cancel();
+        _yearlySub = null;
         if (!mounted) return;
         setState(() {
           _isConnected = false;
           _yearData = YearlyEnergyData.empty(_selectedYear);
           _loadingData = false;
+          _fetchError = null;
         });
       }
     }
+  }
+
+  void _onDeviceIdChanged() {
+    if (!mounted) return;
+    _loadAvailableYears();
   }
 
   void _onBudgetChanged() {
@@ -75,60 +97,133 @@ class _EnergyScreenState extends State<EnergyScreen> {
     }
   }
 
+  void _onAutoCutoffChanged() {
+    final newCutoff = DeviceService.budgetAutoCutoffNotifier.value;
+    if (_autoCutoff != newCutoff && mounted) {
+      setState(() {
+        _autoCutoff = newCutoff;
+      });
+    }
+  }
+
+  void _onUserRoleChanged() {
+    final isOwner = DeviceService.isCurrentOwner;
+    if (_isOwner != isOwner && mounted) {
+      setState(() {
+        _isOwner = isOwner;
+      });
+    }
+  }
+
   // --------------------------------------------------------
   // Muat status koneksi dan daftar tahun dari Firebase
   // --------------------------------------------------------
   Future<void> _loadAvailableYears() async {
     final connected = await DeviceService.isDeviceConnected();
     final budget = await DeviceService.getMonthlyBudget();
+    final autoCutoff = await DeviceService.getBudgetAutoCutoff();
+    final currentDevId = DeviceService.deviceIdNotifier.value;
+    final role = await DeviceService.getUserRole();
+    final isOwner = role.toLowerCase() == 'owner';
 
     if (!connected) {
+      _yearlySub?.cancel();
+      _yearlySub = null;
       if (!mounted) return;
       setState(() {
         _isConnected = false;
+        _isOwner = isOwner;
         _monthlyBudget = budget;
+        _autoCutoff = autoCutoff;
         _yearData = YearlyEnergyData.empty(_selectedYear);
         _loadingData = false;
+        _fetchError = null;
       });
       return;
     }
 
-    final years = await _dbService.fetchAvailableYears();
+    final years = await _dbService.fetchAvailableYears(currentDevId);
     if (!mounted) return;
     setState(() {
       _isConnected = true;
+      _isOwner = isOwner;
       _availableYears = years;
       _monthlyBudget = budget;
+      _autoCutoff = autoCutoff;
       if (!years.contains(_selectedYear) && years.isNotEmpty) {
         _selectedYear = years.first;
       }
     });
-    await _loadYearData(_selectedYear);
+    _loadYearData(_selectedYear);
   }
 
   // --------------------------------------------------------
-  // Muat data energi untuk tahun yang dipilih
+  // Muat data energi untuk tahun yang dipilih dan dengarkan stream real-time
   // --------------------------------------------------------
   Future<void> _loadYearData(int year) async {
     final connected = await DeviceService.isDeviceConnected();
     if (!connected) {
+      _yearlySub?.cancel();
+      _yearlySub = null;
       if (!mounted) return;
       setState(() {
         _isConnected = false;
         _yearData = YearlyEnergyData.empty(year);
         _loadingData = false;
+        _fetchError = null;
       });
       return;
     }
 
-    setState(() => _loadingData = true);
-    final data = await _dbService.fetchYearlyData(year);
-    if (!mounted) return;
+    _yearlySub?.cancel();
+    _yearlySub = null;
+
+    final currentDevId = DeviceService.deviceIdNotifier.value;
+
     setState(() {
-      _isConnected = true;
-      _yearData = data;
-      _loadingData = false;
+      _loadingData = true;
+      _fetchError = null;
     });
+
+    // 1. Initial direct fetch untuk respons instan
+    try {
+      final initialData = await _dbService.fetchYearlyData(year, currentDevId);
+      if (mounted) {
+        setState(() {
+          _isConnected = true;
+          _yearData = initialData;
+          _loadingData = false;
+          _fetchError = _dbService.lastFetchError;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loadingData = false;
+          _fetchError = e.toString();
+        });
+      }
+    }
+
+    // 2. Real-time stream subscription agar halaman otomatis update saat data masuk
+    _yearlySub = _dbService.streamYearlyData(year, currentDevId).listen(
+      (streamData) {
+        if (!mounted) return;
+        setState(() {
+          _isConnected = true;
+          _yearData = streamData;
+          _loadingData = false;
+          _fetchError = null;
+        });
+      },
+      onError: (err) {
+        if (!mounted) return;
+        setState(() {
+          _loadingData = false;
+          _fetchError = err.toString();
+        });
+      },
+    );
   }
 
   // --------------------------------------------------------
@@ -242,72 +337,186 @@ class _EnergyScreenState extends State<EnergyScreen> {
     );
   }
 
+  void _showOwnerOnlyNotification() {
+    if (!mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        backgroundColor: const Color(0xff0D1F3C),
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Colors.amber, width: 1),
+        ),
+        content: const Row(
+          children: [
+            Icon(Icons.lock_outline_rounded, color: Colors.amber, size: 20),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Hanya Pemilik (Owner) perangkat yang berhak mengubah target anggaran bulanan.',
+                style: TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
   // --------------------------------------------------------
   // Dialog ubah target anggaran bulanan
   // --------------------------------------------------------
   Future<void> _showBudgetDialog() async {
+    if (!_isOwner) {
+      _showOwnerOnlyNotification();
+      return;
+    }
     final controller = TextEditingController(text: _monthlyBudget.toInt().toString());
+    bool tempCutoff = _autoCutoff;
 
     await showDialog(
       context: context,
       builder: (ctx) {
-        return AlertDialog(
-          backgroundColor: const Color(0xff0D1F3C),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: const Row(
-            children: [
-              Icon(Icons.account_balance_wallet_rounded, color: Color(0xff00D9A6), size: 20),
-              SizedBox(width: 8),
-              Text('Target Anggaran Bulanan', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-            ],
-          ),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Tentukan batas target pengeluaran listrik per bulan untuk mengontrol konsumsi daya dan memantau proyeksi tagihan.',
-                style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xff0D1F3C),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+              title: const Row(
+                children: [
+                  Icon(Icons.account_balance_wallet_rounded, color: Color(0xff00D9A6), size: 20),
+                  SizedBox(width: 8),
+                  Text('Target Anggaran Bulanan', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
+                ],
               ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: controller,
-                keyboardType: TextInputType.number,
-                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
-                decoration: InputDecoration(
-                  prefixText: 'Rp  ',
-                  prefixStyle: const TextStyle(color: Color(0xff00D9A6), fontWeight: FontWeight.bold),
-                  filled: true,
-                  fillColor: const Color(0xff071426),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Tentukan batas target pengeluaran listrik per bulan untuk mengontrol konsumsi daya dan memantau proyeksi tagihan.',
+                      style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.4),
+                    ),
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: controller,
+                      keyboardType: TextInputType.number,
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
+                      decoration: InputDecoration(
+                        prefixText: 'Rp  ',
+                        prefixStyle: const TextStyle(color: Color(0xff00D9A6), fontWeight: FontWeight.bold),
+                        filled: true,
+                        fillColor: const Color(0xff071426),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: const Color(0xff071426),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: tempCutoff
+                              ? const Color(0xff00D9A6).withValues(alpha: 0.4)
+                              : Colors.white.withValues(alpha: 0.08),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Expanded(
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      Icons.bolt_rounded,
+                                      color: tempCutoff ? const Color(0xff00D9A6) : Colors.white38,
+                                      size: 18,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    const Expanded(
+                                      child: Text(
+                                        'Auto-Cutoff Relay (100%)',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Switch(
+                                value: tempCutoff,
+                                activeColor: const Color(0xff00D9A6),
+                                activeTrackColor: const Color(0xff00D9A6).withValues(alpha: 0.3),
+                                inactiveThumbColor: Colors.white38,
+                                inactiveTrackColor: Colors.white10,
+                                onChanged: (val) {
+                                  setDialogState(() {
+                                    tempCutoff = val;
+                                  });
+                                },
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            tempCutoff
+                                ? 'Relay perangkat IoT akan otomatis MEMUTUS aliran listrik seketika saat akumulasi biaya bulan ini mencapai 100% dari target anggaran.'
+                                : 'Hanya menampilkan peringatan visual merah di layar. Listrik tetap menyala meskipun kuota anggaran telah habis.',
+                            style: TextStyle(
+                              color: tempCutoff ? const Color(0xff00D9A6).withValues(alpha: 0.85) : Colors.white54,
+                              fontSize: 11,
+                              height: 1.35,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Batal', style: TextStyle(color: Colors.white54)),
-            ),
-            ElevatedButton(
-              onPressed: () async {
-                final val = double.tryParse(controller.text);
-                if (val != null && val > 0) {
-                  await DeviceService.saveMonthlyBudget(val);
-                  if (mounted) {
-                    setState(() => _monthlyBudget = val);
-                  }
-                  if (ctx.mounted) Navigator.pop(ctx);
-                }
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xff00D9A6),
-                foregroundColor: Colors.black,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              ),
-              child: const Text('Simpan', style: TextStyle(fontWeight: FontWeight.bold)),
-            ),
-          ],
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('Batal', style: TextStyle(color: Colors.white54)),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    final val = double.tryParse(controller.text);
+                    if (val != null && val > 0) {
+                      await SensorStreamService.instance.updateMonthlyBudgetSettings(
+                        monthlyBudgetRp: val,
+                        autoCutoffEnabled: tempCutoff,
+                      );
+                      if (mounted) {
+                        setState(() {
+                          _monthlyBudget = val;
+                          _autoCutoff = tempCutoff;
+                        });
+                      }
+                      if (ctx.mounted) Navigator.pop(ctx);
+                    }
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xff00D9A6),
+                    foregroundColor: Colors.black,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  ),
+                  child: const Text('Simpan', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ],
+            );
+          },
         );
       },
     );
@@ -396,6 +605,81 @@ class _EnergyScreenState extends State<EnergyScreen> {
     );
   }
 
+  Widget _buildErrorBanner() {
+    final err = _fetchError ?? '';
+    final isPermissionDenied = err.toLowerCase().contains('permission') ||
+        err.toLowerCase().contains('denied') ||
+        err.toLowerCase().contains('izin');
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 18),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xff181C32),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isPermissionDenied ? Colors.redAccent.withValues(alpha: 0.7) : Colors.amber.withValues(alpha: 0.7),
+          width: 1.2,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.2),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: isPermissionDenied
+                  ? Colors.redAccent.withValues(alpha: 0.15)
+                  : Colors.amber.withValues(alpha: 0.15),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              isPermissionDenied ? Icons.lock_outline_rounded : Icons.warning_amber_rounded,
+              color: isPermissionDenied ? Colors.redAccent : Colors.amber,
+              size: 22,
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  isPermissionDenied ? 'Izin Akses Ditolak (Permission Denied)' : 'Gagal Memuat Data Histori',
+                  style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  isPermissionDenied
+                      ? 'Akun Anda belum terdaftar sebagai member aktif perangkat ini di Firebase Realtime Database.'
+                      : err,
+                  style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.3),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          ElevatedButton(
+            onPressed: () => _loadAvailableYears(),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xff00D9A6),
+              foregroundColor: Colors.black,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            child: const Text('Coba Lagi', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
+  }
+
   // ==========================================
   // MOBILE LAYOUT
   // ==========================================
@@ -407,6 +691,7 @@ class _EnergyScreenState extends State<EnergyScreen> {
         const SizedBox(height: 18),
 
         if (!_isConnected) _buildDisconnectedBanner(),
+        if (_isConnected && _fetchError != null) _buildErrorBanner(),
 
         // SUMMARY CARDS
         if (_loadingData)
@@ -432,7 +717,10 @@ class _EnergyScreenState extends State<EnergyScreen> {
         if (_loadingData)
           _buildLoadingCard(height: 300)
         else
-          MonthlyEnergyChart(data: _yearData.monthlyEnergy),
+          MonthlyEnergyChart(
+            data: _yearData.monthlyEnergy,
+            isConnected: _isConnected,
+          ),
 
         const SizedBox(height: 18),
 
@@ -458,6 +746,7 @@ class _EnergyScreenState extends State<EnergyScreen> {
         const SizedBox(height: 22),
 
         if (!_isConnected) _buildDisconnectedBanner(),
+        if (_isConnected && _fetchError != null) _buildErrorBanner(),
 
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -488,7 +777,10 @@ class _EnergyScreenState extends State<EnergyScreen> {
                     )
                   : Column(
                       children: [
-                        MonthlyEnergyChart(data: _yearData.monthlyEnergy),
+                        MonthlyEnergyChart(
+                          data: _yearData.monthlyEnergy,
+                          isConnected: _isConnected,
+                        ),
                         const SizedBox(height: 18),
                         MonthlyCostChart(data: _yearData.monthlyCost),
                       ],
@@ -607,14 +899,14 @@ class _EnergyScreenState extends State<EnergyScreen> {
     final clampedBudgetRatio = (budgetUsedPercent / 100).clamp(0.0, 1.0);
 
     Color budgetColor = _isConnected ? const Color(0xff00D9A6) : Colors.white38;
-    String budgetStatus = _isConnected ? 'Aman Dalam Target Anggaran' : 'Smart Meter Belum Terhubung';
+    String budgetStatus = _isConnected ? (_autoCutoff ? 'Aman (Proteksi Auto-Trip Aktif)' : 'Aman Dalam Target Anggaran') : 'Smart Meter Belum Terhubung';
     if (_isConnected) {
       if (budgetUsedPercent >= 100) {
         budgetColor = Colors.redAccent;
-        budgetStatus = 'Melebihi Kuota Anggaran!';
+        budgetStatus = _autoCutoff ? 'Melebihi Kuota! Listrik Terputus' : 'Melebihi Kuota Anggaran!';
       } else if (budgetUsedPercent >= 75) {
         budgetColor = Colors.orangeAccent;
-        budgetStatus = 'Mendekati Batas Anggaran';
+        budgetStatus = _autoCutoff ? 'Mendekati Batas (Auto-Trip Aktif)' : 'Mendekati Batas Anggaran';
       }
     }
 
@@ -647,15 +939,40 @@ class _EnergyScreenState extends State<EnergyScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text(
-                            'Target Anggaran Bulanan',
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                          Row(
+                            children: [
+                              const Flexible(
+                                child: Text(
+                                  'Target Anggaran Bulanan',
+                                  overflow: TextOverflow.ellipsis,
+                                  maxLines: 1,
+                                  style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                decoration: BoxDecoration(
+                                  color: _autoCutoff
+                                      ? const Color(0xff00D9A6).withValues(alpha: 0.15)
+                                      : Colors.white10,
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  _autoCutoff ? 'AUTO-TRIP' : 'INFO',
+                                  style: TextStyle(
+                                    fontSize: 8.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: _autoCutoff ? const Color(0xff00D9A6) : Colors.white60,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
                           const SizedBox(height: 2),
                           Row(
                             children: [
-                              Icon(Icons.shield_outlined, color: budgetColor, size: 12),
+                              Icon(_autoCutoff ? Icons.bolt_rounded : Icons.shield_outlined, color: budgetColor, size: 12),
                               const SizedBox(width: 4),
                               Expanded(
                                 child: Text(
@@ -674,28 +991,38 @@ class _EnergyScreenState extends State<EnergyScreen> {
               ),
               const SizedBox(width: 8),
               InkWell(
-                onTap: _showBudgetDialog,
+                onTap: _isOwner ? _showBudgetDialog : _showOwnerOnlyNotification,
                 borderRadius: BorderRadius.circular(8),
                 child: Container(
                   padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
                   decoration: BoxDecoration(
-                    color: const Color(0xff00D9A6).withValues(alpha: 0.12),
+                    color: _isOwner
+                        ? const Color(0xff00D9A6).withValues(alpha: 0.12)
+                        : Colors.white.withValues(alpha: 0.05),
                     borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: const Color(0xff00D9A6).withValues(alpha: 0.3)),
+                    border: Border.all(
+                      color: _isOwner
+                          ? const Color(0xff00D9A6).withValues(alpha: 0.3)
+                          : Colors.white24,
+                    ),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
                         'Rp ${budgetLimit.toInt()}',
-                        style: const TextStyle(
-                          color: Color(0xff00D9A6),
+                        style: TextStyle(
+                          color: _isOwner ? const Color(0xff00D9A6) : Colors.white70,
                           fontSize: 11.5,
                           fontWeight: FontWeight.bold,
                         ),
                       ),
                       const SizedBox(width: 4),
-                      const Icon(Icons.edit_rounded, color: Color(0xff00D9A6), size: 12),
+                      Icon(
+                        _isOwner ? Icons.edit_rounded : Icons.lock_outline_rounded,
+                        color: _isOwner ? const Color(0xff00D9A6) : Colors.white38,
+                        size: 12,
+                      ),
                     ],
                   ),
                 ),

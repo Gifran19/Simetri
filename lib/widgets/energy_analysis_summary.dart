@@ -52,7 +52,7 @@ class EnergyAnalysisSummary extends StatelessWidget {
                   iconBg: const Color(0xff0E3D35),
                   iconColor: const Color(0xff00D9A6),
                   title: 'Total Pemakaian',
-                  value: '${yearlyEnergy.toStringAsFixed(1)} kWh',
+                  value: '${yearlyEnergy.toStringAsFixed(3)} kWh',
                   changePercent: energyChangePercent,
                   prevYear: year - 1,
                 ),
@@ -65,7 +65,7 @@ class EnergyAnalysisSummary extends StatelessWidget {
                   iconBg: const Color(0xff0B3842),
                   iconColor: const Color(0xff00D9A6),
                   title: 'Rata-rata / bulan',
-                  value: '${averageEnergy.toStringAsFixed(1)} kWh',
+                  value: '${averageEnergy.toStringAsFixed(3)} kWh',
                   changePercent: energyChangePercent,
                   prevYear: year - 1,
                 ),
@@ -176,9 +176,9 @@ class EnergyAnalysisSummary extends StatelessWidget {
                 if (changePercent != null)
                   _buildChangeBadge(changePercent, prevYear)
                 else
-                  Text(
-                    'Data tahun $prevYear tidak tersedia',
-                    style: const TextStyle(color: Colors.white38, fontSize: 7),
+                  const Text(
+                    'Belum ada data pembanding',
+                    style: TextStyle(color: Colors.white38, fontSize: 8),
                   ),
               ],
             ),
