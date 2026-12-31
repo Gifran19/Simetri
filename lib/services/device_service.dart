@@ -26,6 +26,7 @@ class DeviceService {
   static const String _keyConnected = 'simetri_is_connected';
   static const String _keyPowerLimit = 'simetri_power_limit_va';
   static const String _keyMonthlyBudget = 'simetri_monthly_budget_rp';
+  static const String _keyBudgetAutoCutoff = 'simetri_budget_auto_cutoff';
   static const String _keyBiometricEnabled = 'simetri_biometric_enabled';
   static const String _keyHasOnboarded = 'simetri_has_onboarded';
   static const String _keyDeviceId = 'simetri_paired_device_id';
@@ -193,7 +194,9 @@ class DeviceService {
   /// selalu 100% sinkron secara instan (0 ms).
   static final ValueNotifier<bool> connectionNotifier = ValueNotifier<bool>(false);
   static final ValueNotifier<double> budgetNotifier = ValueNotifier<double>(300000.0);
+  static final ValueNotifier<bool> budgetAutoCutoffNotifier = ValueNotifier<bool>(false);
   static final ValueNotifier<String> deviceIdNotifier = ValueNotifier<String>(defaultDeviceId);
+  static final ValueNotifier<String> userRoleNotifier = ValueNotifier<String>('member');
 
   /// Ambil Kode / ID Perangkat ESP32 yang terhubung
   static Future<String> getPairedDeviceId() async {
@@ -242,12 +245,19 @@ class DeviceService {
   static Future<void> saveUserRole(String role) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keySavedRole, role);
+    userRoleNotifier.value = role;
   }
 
   static Future<String> getUserRole() async {
     final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_keySavedRole) ?? 'member';
+    final role = prefs.getString(_keySavedRole) ?? 'member';
+    if (userRoleNotifier.value != role) {
+      userRoleNotifier.value = role;
+    }
+    return role;
   }
+
+  static bool get isCurrentOwner => userRoleNotifier.value.toLowerCase() == 'owner';
 
   /// Cek apakah pengguna sebelumnya sudah pernah menghubungkan perangkat
   static Future<bool> isDeviceConnected() async {
@@ -296,6 +306,21 @@ class DeviceService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_keyMonthlyBudget, budgetRp);
     budgetNotifier.value = budgetRp;
+  }
+
+  static Future<bool> getBudgetAutoCutoff() async {
+    final prefs = await SharedPreferences.getInstance();
+    final enabled = prefs.getBool(_keyBudgetAutoCutoff) ?? false;
+    if (budgetAutoCutoffNotifier.value != enabled) {
+      budgetAutoCutoffNotifier.value = enabled;
+    }
+    return enabled;
+  }
+
+  static Future<void> saveBudgetAutoCutoff(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_keyBudgetAutoCutoff, enabled);
+    budgetAutoCutoffNotifier.value = enabled;
   }
 
   static Future<bool> isBiometricEnabled() async {

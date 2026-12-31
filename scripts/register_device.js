@@ -129,7 +129,7 @@ if (mode === 'emulator') {
   const serviceAccount = require(serviceAccountPath);
   projectId = serviceAccount.project_id;
   const namespace = (process.env.FIREBASE_DATABASE_NAMESPACE || `${projectId}-default-rtdb`);
-  databaseURL = process.env.FIREBASE_DATABASE_URL || `https://${namespace}.firebaseio.com`;
+  databaseURL = process.env.FIREBASE_DATABASE_URL || `https://${namespace}.asia-southeast1.firebasedatabase.app`;
 
   // Validasi: pastikan project ID dan database URL tidak kosong atau masih placeholder
   if (!projectId || projectId.includes('YOUR_') || projectId.length < 4) {

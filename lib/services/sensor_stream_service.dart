@@ -291,6 +291,16 @@ class SensorStreamService {
               DeviceService.setTariffFromCloud(tariffVal);
               _recomputeTariffSync();
             }
+
+            final b = raw['monthly_budget'];
+            if (b is num && b > 0) {
+              DeviceService.saveMonthlyBudget(b.toDouble());
+            }
+
+            final cut = raw['budget_auto_cutoff'];
+            if (cut is bool) {
+              DeviceService.saveBudgetAutoCutoff(cut);
+            }
           }
         },
         onError: (Object error) {
@@ -523,6 +533,32 @@ class SensorStreamService {
       return true;
     } catch (e) {
       debugPrint('Error canceling scheduled tariff: $e');
+      return false;
+    }
+  }
+
+  /// Memperbarui pengaturan target anggaran bulanan dan proteksi relay auto-cutoff ke Firebase RTDB
+  Future<bool> updateMonthlyBudgetSettings({
+    required double monthlyBudgetRp,
+    required bool autoCutoffEnabled,
+  }) async {
+    await DeviceService.saveMonthlyBudget(monthlyBudgetRp);
+    await DeviceService.saveBudgetAutoCutoff(autoCutoffEnabled);
+
+    if (kDemoMode) return true;
+
+    final db = _db;
+    if (db == null) return true;
+
+    try {
+      await db.ref(rtdbControlPath).update({
+        'monthly_budget': monthlyBudgetRp,
+        'budget_auto_cutoff': autoCutoffEnabled,
+        'updated_at': ServerValue.timestamp,
+      }).timeout(const Duration(seconds: 8));
+      return true;
+    } catch (e) {
+      debugPrint('Error updating monthly budget in RTDB: $e');
       return false;
     }
   }
